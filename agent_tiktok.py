@@ -25,12 +25,15 @@ VIDEOS_IA_DIR = BASE_DIR / "videos_ia"
 HISTORY_PATH = BASE_DIR / "data" / "history.json"
 OUTPUT_DIR = BASE_DIR / "output"
 TEMP_DIR = OUTPUT_DIR / "temp"
+GREENSCREEN_DIR = OUTPUT_DIR / "poulpy_fond_vert"
 PENDING_POST_PATH = OUTPUT_DIR / "pending_post.json"
 
 VOICE_NAME = os.getenv("POULPY_VOICE", "fr-FR-RemyMultilingualNeural")
-VOICE_RATE = os.getenv("POULPY_VOICE_RATE", "+8%")
+VOICE_RATE = os.getenv("POULPY_VOICE_RATE", "+4%")
 VOICE_PITCH = os.getenv("POULPY_VOICE_PITCH", "+10Hz")
 
+# Plancher garanti à 66.5s pour être toujours au-dessus de 1 min 05 s (65s)
+MIN_VIDEO_DURATION_SEC = float(os.getenv("MIN_VIDEO_DURATION_SEC", "66.5"))
 COVER_INTRO_SEC = 0.12  # 4 frames à 30 fps au début pour fixer la miniature TikTok
 
 RSS_FEEDS = [
@@ -277,7 +280,7 @@ def select_and_script_news(candidates: list) -> tuple[dict, dict]:
         temperature=0.3,
         system_prompt=(
             "Tu es le rédacteur en chef du compte TikTok 'Poulpy t'explique' (10k+ abonnés). "
-            "Choisis l'actualité la plus intéressante à vulgariser en 60 secondes "
+            "Choisis l'actualité la plus intéressante à vulgariser en 1 minute 10 "
             "(vie quotidienne, tech, argent, météo, sport, société, science, insolite). "
             "Écarte les faits divers sanglants, attentats ou drames violents. "
             "Réponds en JSON : {\"selected_index\": 0, \"topic_slug\": \"2-3 mots clés minuscules\"}."
@@ -302,22 +305,23 @@ def select_and_script_news(candidates: list) -> tuple[dict, dict]:
         f"Titre : {chosen['title']}\n"
         f"Source : {chosen['source']}\n"
         f"Résumé RSS : {chosen['summary']}\n"
-        f"Contenu extrait : {article_text[:3500]}"
+        f"Contenu extrait : {article_text[:4000]}"
     )
 
     script_prompt = """
-Génère en JSON strict tout le paquet de production d'une vidéo TikTok 'Poulpy t'explique' de 62 secondes (~165 à 180 mots au total).
+Génère en JSON strict tout le paquet de production d'une vidéo TikTok 'Poulpy t'explique' d'environ 68 à 72 secondes (ENTRE 195 ET 220 MOTS parlés au total).
 Règles impératives :
 1. Utilise UNIQUEMENT les faits présents dans la source fournie (n'invente aucun chiffre absent du texte).
-2. Ton dynamique, clair, tutoiement ("tu"), vulgarisation intelligente comme un ami qui résume l'actu qui vient de tomber.
-3. Exactement 10 segments dans "segments" (~16 à 18 mots par segment) :
+2. Ton dynamique, clair, tutoiement ("tu"), vulgarisation intelligente comme un ami qui décrypte l'actu qui vient de tomber.
+3. Exactement 12 segments dans "segments" (environ 16 à 19 mots par segment, phrases complètes et fluides) :
    - Segment 1 : question ou constat choc qui se termine par "Poulpy t'explique !"
-   - Segments 2 à 4 : ce qui vient d'être annoncé concrètement.
-   - Segments 5 à 9 : pourquoi ça fait réagir et ce que ça change au quotidien.
-   - Segment 10 : question ouverte tranchée pour lancer le débat en commentaire.
+   - Segments 2 à 4 : ce qui vient d'être annoncé concrètement (qui, quoi, contexte immédiat).
+   - Segments 5 à 8 : pourquoi tout le monde en parle et les détails clés à comprendre.
+   - Segments 9 à 11 : ce que ça change concrètement au quotidien ou les arguments des deux camps.
+   - Segment 12 : question ouverte tranchée pour lancer le débat en commentaire.
 4. "cover_title" : 2 ou 3 mots MAXIMUM en MAJUSCULES sans émoji (ex: "PRIX DU TRAIN", "L'IA AU BAC", "ALERTE MÉTÉO").
 5. "theme_color" : une valeur parmi ["red_fire", "emerald_green", "neon_purple", "steel_blue"].
-6. "cover_pose" et chaque "pose" de segment : une valeur parmi ["choque", "blase", "content", "zen", "serieux", "question"].
+6. "cover_pose" et chaque "pose" de segment : une valeur parmi ["choque", "blase", "content", "zen", "serieux", "question"]. Varie les poses d'un segment à l'autre !
 7. "bg_prompt" : description en anglais d'un décor vertical stylisé 3D cinéma lié au segment, SANS texte ni personnage poulpe ("3D stylized environment, cinematic lighting, shallow depth of field, no text, no characters...").
 8. "bg_query" : 2 mots anglais simples décrivant le thème pour recherche photo de secours (ex: "supermarket checkout", "train station").
 
@@ -329,7 +333,7 @@ Format JSON attendu :
   "caption_seo": "Accroche SEO...\n\n📌 Ce qu'il faut retenir :\n• Point 1\n• Point 2\n• Point 3\n\nSource : ...\nTu trouves ça logique ou abusé ? 👇\n\n#poulpytexplique #actualites #decryptage #france #info",
   "segments": [
     {
-      "text": "Les tickets papier bientôt finis en caisse ? Poulpy t'explique !",
+      "text": "Les tickets papier bientôt finis pour de bon à la caisse ? Bouge pas, Poulpy t'explique !",
       "pose": "choque",
       "highlight_word": "finis",
       "bg_prompt": "3D stylized modern supermarket checkout counter, dramatic warm lighting, shallow depth of field, no text, no characters",
@@ -345,6 +349,31 @@ Format JSON attendu :
         system_prompt=script_prompt,
         user_prompt=source_context,
     )
+
+    total_words = sum(len(s.get("text", "").split()) for s in plan.get("segments", []))
+    print(f"[SCRIPT] Premier jet : {len(plan.get('segments', []))} segments, {total_words} mots.")
+
+    # Relance automatique si le texte est trop court afin d'atteindre > 1 min 05 s naturellement
+    if total_words < 175 or len(plan.get("segments", [])) < 10:
+        print("[SCRIPT] Texte un peu court pour 1m05s, enrichissement automatique via Groq...")
+        try:
+            plan = ask_groq_json(
+                client=client,
+                candidate_models=candidate_models,
+                temperature=0.5,
+                system_prompt=script_prompt,
+                user_prompt=(
+                    f"{source_context}\n\n"
+                    f"ATTENTION : ton brouillon précédent ne faisait que {total_words} mots. "
+                    f"Développe chaque explication pour produire EXACTEMENT 12 segments totalisant au moins 200 mots, "
+                    f"sans inventer de faits hors source."
+                ),
+            )
+            new_words = sum(len(s.get("text", "").split()) for s in plan.get("segments", []))
+            print(f"[SCRIPT] Jet enrichi : {len(plan.get('segments', []))} segments, {new_words} mots.")
+        except Exception as exc:
+            print(f"[SCRIPT] Conservation du premier jet ({exc})")
+
     return chosen, plan
 
 
@@ -456,17 +485,21 @@ def remove_outer_white_bg(src_path: Path) -> Path:
 
     if not already_transparent:
         white_corners = sum(1 for c in corners if c[0] >= 240 and c[1] >= 240 and c[2] >= 240)
-        if white_corners >= 2:
+        green_corners = sum(1 for c in corners if c[1] >= 150 and c[1] > c[0] + 45 and c[1] > c[2] + 45)
+
+        if white_corners >= 2 or green_corners >= 2:
             visited = bytearray(w * h)
             queue = deque()
 
-            def is_bg_white(r: int, g: int, b: int) -> bool:
-                return r >= 244 and g >= 244 and b >= 244 and (max(r, g, b) - min(r, g, b)) <= 10
+            def is_bg_pixel(r: int, g: int, b: int) -> bool:
+                if white_corners >= 2:
+                    return r >= 244 and g >= 244 and b >= 244 and (max(r, g, b) - min(r, g, b)) <= 10
+                return g >= 135 and g > r + 35 and g > b + 35
 
             for x in range(w):
                 for y in (0, h - 1):
                     r, g, b, _ = px[x, y]
-                    if is_bg_white(r, g, b):
+                    if is_bg_pixel(r, g, b):
                         idx = y * w + x
                         visited[idx] = 1
                         queue.append((x, y))
@@ -475,7 +508,7 @@ def remove_outer_white_bg(src_path: Path) -> Path:
                     idx = y * w + x
                     if not visited[idx]:
                         r, g, b, _ = px[x, y]
-                        if is_bg_white(r, g, b):
+                        if is_bg_pixel(r, g, b):
                             visited[idx] = 1
                             queue.append((x, y))
 
@@ -487,10 +520,10 @@ def remove_outer_white_bg(src_path: Path) -> Path:
                         nidx = ny * w + nx
                         if not visited[nidx]:
                             r, g, b, a = px[nx, ny]
-                            if is_bg_white(r, g, b):
+                            if is_bg_pixel(r, g, b):
                                 visited[nidx] = 1
                                 queue.append((nx, ny))
-                            elif a > 0 and r >= 232 and g >= 232 and b >= 232 and (max(r, g, b) - min(r, g, b)) <= 14:
+                            elif white_corners >= 2 and a > 0 and r >= 232 and g >= 232 and b >= 232 and (max(r, g, b) - min(r, g, b)) <= 14:
                                 soft_a = max(0, min(a, int((250 - min(r, g, b)) * 12)))
                                 px[nx, ny] = (r, g, b, soft_a)
 
@@ -498,7 +531,6 @@ def remove_outer_white_bg(src_path: Path) -> Path:
     if bbox:
         img = img.crop(bbox)
 
-    # Canevas uniforme 920x920 pour que toutes les poses gardent la même échelle
     img.thumbnail((880, 880), Image.Resampling.LANCZOS)
     canvas = Image.new("RGBA", (920, 920), (0, 0, 0, 0))
     cx = (920 - img.width) // 2
@@ -508,18 +540,40 @@ def remove_outer_white_bg(src_path: Path) -> Path:
     return cached
 
 
+def extract_first_frame(video_path: Path) -> Path:
+    frame_png = TEMP_DIR / f"first_frame_{video_path.stem}.png"
+    if not frame_png.exists():
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", str(video_path), "-frames:v", "1", str(frame_png)],
+            check=True,
+        )
+    return frame_png
+
+
 def resolve_poulpy_png(pose: str) -> Path:
-    poulpy_dir = get_asset_subdir("poulpy", ("*.png", "*.jpg", "*.jpeg", "*.webp"))
+    """Renvoie un PNG détouré (pour la miniature cover.png ou si aucune boucle vidéo n'existe)."""
+    poulpy_dir = get_asset_subdir("poulpy", ("*.png", "*.jpg", "*.jpeg", "*.webp", "*.mp4", "*.webm"))
     poulpy_dir.mkdir(parents=True, exist_ok=True)
-    all_files = [
+
+    img_files = [
         p for p in sorted(poulpy_dir.iterdir())
         if p.is_file() and p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}
     ]
-    for p in all_files:
+    for p in img_files:
         if p.stem.lower().startswith(pose.lower()):
             return remove_outer_white_bg(p)
-    if all_files:
-        return remove_outer_white_bg(all_files[0])
+    if img_files:
+        return remove_outer_white_bg(img_files[0])
+
+    vid_files = [
+        p for p in sorted(poulpy_dir.iterdir())
+        if p.is_file() and p.suffix.lower() in {".mp4", ".webm", ".mov"}
+    ]
+    for p in vid_files:
+        if p.stem.lower().startswith(pose.lower()):
+            return remove_outer_white_bg(extract_first_frame(p))
+    if vid_files:
+        return remove_outer_white_bg(extract_first_frame(vid_files[0]))
 
     fallback = TEMP_DIR / "placeholder_poulpy.png"
     if not fallback.exists():
@@ -528,6 +582,115 @@ def resolve_poulpy_png(pose: str) -> Path:
         d.ellipse((110, 110, 810, 810), fill=(245, 130, 165, 255), outline=(40, 20, 30, 255), width=12)
         img.save(fallback, "PNG")
     return fallback
+
+
+def export_greenscreen_kit() -> None:
+    """Prépare automatiquement les PNG de Poulpy sur fond vert #00FF00 prêts à animer en IA vidéo."""
+    poulpy_dir = get_asset_subdir("poulpy", ("*.png", "*.jpg", "*.jpeg", "*.webp"))
+    if not poulpy_dir.exists():
+        return
+    GREENSCREEN_DIR.mkdir(parents=True, exist_ok=True)
+    for p in sorted(poulpy_dir.iterdir()):
+        if p.is_file() and p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}:
+            clean_sprite = Image.open(remove_outer_white_bg(p)).convert("RGBA")
+            gs = Image.new("RGBA", (1080, 1080), (0, 255, 0, 255))
+            gx = (1080 - clean_sprite.width) // 2
+            gy = (1080 - clean_sprite.height) // 2
+            gs.alpha_composite(clean_sprite, (gx, gy))
+            gs.convert("RGB").save(GREENSCREEN_DIR / f"{p.stem}_greenscreen.png", "PNG")
+
+
+def inspect_video_loop(video_path: Path) -> dict:
+    """Détecte automatiquement si une boucle vidéo Poulpy est transparente (.webm) ou sur fond vert/bleu (.mp4)."""
+    codec = ""
+    try:
+        codec = subprocess.check_output(
+            [
+                "ffprobe", "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "stream=codec_name",
+                "-of", "default=noprint_wrappers=1:nokey=1",
+                str(video_path),
+            ],
+            text=True,
+        ).strip().lower()
+    except Exception:
+        pass
+
+    decoder_args = []
+    if video_path.suffix.lower() == ".webm":
+        if "vp9" in codec:
+            decoder_args = ["-c:v", "libvpx-vp9"]
+        elif "vp8" in codec:
+            decoder_args = ["-c:v", "libvpx"]
+
+    probe_png = TEMP_DIR / f"probe_{video_path.stem}.png"
+    if not probe_png.exists():
+        subprocess.run(
+            ["ffmpeg", "-y", *decoder_args, "-i", str(video_path), "-frames:v", "1", str(probe_png)],
+            check=True,
+        )
+
+    im = Image.open(probe_png).convert("RGBA")
+    w, h = im.size
+    corners = [
+        im.getpixel((2, 2)),
+        im.getpixel((max(0, w - 3), 2)),
+        im.getpixel((2, max(0, h - 3))),
+        im.getpixel((max(0, w - 3), max(0, h - 3))),
+    ]
+
+    if sum(c[3] for c in corners) / 4 < 128:
+        return {"mode": "alpha", "hex": "0x00FF00", "decoder_args": decoder_args}
+
+    green_candidates = [c for c in corners if c[1] > 125 and c[1] > c[0] + 35 and c[1] > c[2] + 35]
+    if len(green_candidates) >= 2:
+        best = max(green_candidates, key=lambda c: c[1] - max(c[0], c[2]))
+        return {
+            "mode": "greenscreen",
+            "hex": f"0x{best[0]:02X}{best[1]:02X}{best[2]:02X}",
+            "decoder_args": decoder_args,
+        }
+
+    blue_candidates = [c for c in corners if c[2] > 125 and c[2] > c[0] + 35 and c[2] > c[1] + 35]
+    if len(blue_candidates) >= 2:
+        best = max(blue_candidates, key=lambda c: c[2] - max(c[0], c[1]))
+        return {
+            "mode": "bluescreen",
+            "hex": f"0x{best[0]:02X}{best[1]:02X}{best[2]:02X}",
+            "decoder_args": decoder_args,
+        }
+
+    return {"mode": "opaque", "hex": "0x00FF00", "decoder_args": decoder_args}
+
+
+def resolve_poulpy_visual(pose: str) -> tuple[Path, bool, dict]:
+    """Cherche d'abord une boucle vidéo animée (.mp4/.webm/.mov) pour l'émotion demandée, sinon le PNG."""
+    loop_dirs = [
+        get_asset_subdir("poulpy_loops", ("*.mp4", "*.webm", "*.mov")),
+        get_asset_subdir("poulpy", ("*.mp4", "*.webm", "*.mov", "*.png")),
+    ]
+    vid_exts = {".webm", ".mp4", ".mov"}
+
+    found_videos = []
+    for d in loop_dirs:
+        if d.exists():
+            for p in sorted(d.iterdir()):
+                if p.is_file() and p.suffix.lower() in vid_exts and p not in found_videos:
+                    found_videos.append(p)
+
+    for v in found_videos:
+        if v.stem.lower().startswith(pose.lower()):
+            return v, True, inspect_video_loop(v)
+
+    # Si l'utilisateur n'a mis QUE des vidéos dans le dossier, on prend la première par défaut
+    poulpy_dir = get_asset_subdir("poulpy", ("*.png", "*.jpg", "*.jpeg", "*.webp"))
+    has_pngs = poulpy_dir.exists() and any(
+        p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"} for p in poulpy_dir.iterdir() if p.is_file()
+    )
+    if found_videos and not has_pngs:
+        return found_videos[0], True, inspect_video_loop(found_videos[0])
+
+    return resolve_poulpy_png(pose), False, {}
 
 
 def build_cover(bg_path: Path, cover_title: str, theme_color: str, cover_pose: str, out_path: Path) -> None:
@@ -573,7 +736,6 @@ def build_cover(bg_path: Path, cover_title: str, theme_color: str, cover_pose: s
 
 
 async def synthesize_segment_tts(text: str, mp3_path: Path) -> list[dict]:
-    # Prononciation française naturelle "Poulpi" à l'oral tout en gardant "Poulpy" à l'écrit
     spoken_input = re.sub(r"\bpoulpy\b", "Poulpi", text, flags=re.IGNORECASE)
     kwargs = {"text": spoken_input, "voice": VOICE_NAME, "rate": VOICE_RATE, "pitch": VOICE_PITCH}
     if "boundary" in inspect.signature(edge_tts.Communicate.__init__).parameters:
@@ -705,21 +867,64 @@ def render_video(plan: dict, ass_path: Path, out_mp4: Path) -> None:
         dur = seg["final_dur"]
         frames = max(15, int(round(dur * 30)))
         bg_path = seg["bg_path"]
-        poulpy_png = resolve_poulpy_png(seg.get("pose", "serieux"))
+        media_path, is_video, vid_meta = resolve_poulpy_visual(seg.get("pose", "serieux"))
         seg_clip = TEMP_DIR / f"seg_{i:02d}.mp4"
 
-        vf_complex = (
+        # Alternance zoom avant / zoom arrière sur le décor pour rythmer l'image
+        if i % 2 == 0:
+            z_expr = "min(zoom+0.0009,1.10)"
+        else:
+            z_expr = "if(lte(on,1),1.10,max(zoom-0.0009,1.00))"
+
+        bg_chain = (
             f"[0:v]scale=1200:2134,"
-            f"zoompan=z='min(zoom+0.0007,1.08)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
-            f"d={frames}:s=1080x1920:fps=30[bg];"
-            f"[1:v]format=rgba,scale=780:780[p];"
-            f"[bg][p]overlay=(W-w)/2:330+14*sin(2*PI*t/2.4):shortest=1,format=yuv420p[v]"
+            f"zoompan=z='{z_expr}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+            f"d={frames}:s=1080x1920:fps=30[bg]"
         )
+
+        if is_video:
+            # Niveau 2 : vraie boucle vidéo 3D de Poulpy (.mp4 fond vert/bleu ou .webm transparent)
+            mode = vid_meta.get("mode", "alpha")
+            hex_c = vid_meta.get("hex", "0x00FF00")
+            dec_args = vid_meta.get("decoder_args", [])
+
+            if mode == "greenscreen":
+                p_chain = (
+                    f"[1:v]fps=30,format=rgba,colorkey={hex_c}:0.26:0.10,"
+                    f"despill=type=green,scale=820:820:force_original_aspect_ratio=decrease[p]"
+                )
+            elif mode == "bluescreen":
+                p_chain = (
+                    f"[1:v]fps=30,format=rgba,colorkey={hex_c}:0.26:0.10,"
+                    f"despill=type=blue,scale=820:820:force_original_aspect_ratio=decrease[p]"
+                )
+            else:
+                p_chain = "[1:v]fps=30,format=rgba,scale=820:820:force_original_aspect_ratio=decrease[p]"
+
+            ov_chain = (
+                "[bg][p]overlay=x='(W-w)/2':"
+                "y='310+if(lt(t,0.20),(0.20-t)*180,0)':shortest=1,format=yuv420p[v]"
+            )
+            poulpy_input_args = ["-stream_loop", "-1", *dec_args, "-i", str(media_path)]
+        else:
+            # Niveau 1 : animation Marionnette 2.5D vivante (rebond d'entrée + inclinaison + balancement)
+            p_chain = (
+                "[1:v]format=rgba,scale=790:790,"
+                "rotate='0.045*sin(2*PI*t/1.8)':ow=900:oh=900:c=none[p]"
+            )
+            ov_chain = (
+                "[bg][p]overlay=x='(W-w)/2+22*sin(2*PI*t/2.7)':"
+                "y='275+24*sin(2*PI*t/1.35)+if(lt(t,0.22),(0.22-t)*220,0)':"
+                "shortest=1,format=yuv420p[v]"
+            )
+            poulpy_input_args = ["-loop", "1", "-r", "30", "-i", str(media_path)]
+
+        vf_complex = f"{bg_chain};{p_chain};{ov_chain}"
         subprocess.run(
             [
                 "ffmpeg", "-y",
                 "-i", str(bg_path),
-                "-loop", "1", "-i", str(poulpy_png),
+                *poulpy_input_args,
                 "-filter_complex", vf_complex,
                 "-map", "[v]", "-t", f"{dur:.3f}", "-r", "30",
                 "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
@@ -924,13 +1129,14 @@ async def step_generate() -> None:
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     TEMP_DIR.mkdir(parents=True, exist_ok=True)
     cleanup_old_transit_videos(max_age_hours=48)
+    export_greenscreen_kit()
 
-    poulpy_dir = get_asset_subdir("poulpy", ("*.png", "*.jpg", "*.jpeg", "*.webp"))
-    found_imgs = [
+    poulpy_dir = get_asset_subdir("poulpy", ("*.png", "*.jpg", "*.jpeg", "*.webp", "*.mp4", "*.webm"))
+    found_media = [
         p.name for p in sorted(poulpy_dir.iterdir())
-        if p.is_file() and p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}
+        if p.is_file() and p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".mp4", ".webm", ".mov"}
     ] if poulpy_dir.exists() else []
-    print(f"[POULPY] Dossier détecté : {poulpy_dir} -> {found_imgs}")
+    print(f"[POULPY] Médias détectés dans {poulpy_dir} -> {found_media}")
 
     history = load_history()
     candidates = fetch_fresh_news(history)
@@ -961,9 +1167,10 @@ async def step_generate() -> None:
         seg["audio_dur"] = audio_dur
         raw_voice_total += audio_dur
 
-    target_min_sec = 61.5
-    extra_needed = max(0.0, target_min_sec - raw_voice_total)
-    pad_each = max(0.22, min(0.85, extra_needed / max(1, len(segments))))
+    # Garantie mathématique : durée finale toujours >= MIN_VIDEO_DURATION_SEC (66.5s par défaut, soit > 1m05s)
+    default_pause = 0.28
+    needed_total_pauses = MIN_VIDEO_DURATION_SEC - (COVER_INTRO_SEC + raw_voice_total)
+    pad_each = max(default_pause, needed_total_pauses / max(1, len(segments)))
 
     ass_chunks = []
     cursor = COVER_INTRO_SEC
@@ -976,7 +1183,6 @@ async def step_generate() -> None:
             step = seg["audio_dur"] / max(1, len(raw_words))
             wt = [{"word": w, "start": k * step, "end": (k + 1) * step} for k, w in enumerate(raw_words)]
 
-        # Découpage court (max 3 mots ou ~18 caractères) pour éviter tout débordement horizontal
         grouped = []
         cur_grp = []
         cur_len = 0
@@ -1045,7 +1251,8 @@ async def step_generate() -> None:
         ),
         encoding="utf-8",
     )
-    print(f"[OK] Vidéo prête ({probe_duration(final_video):.1f}s) -> videos_ia/{video_filename}")
+    final_dur = probe_duration(final_video)
+    print(f"[OK] Vidéo prête ({final_dur:.1f}s, soit > 1m05s) -> videos_ia/{video_filename}")
 
 
 def step_publish() -> None:
