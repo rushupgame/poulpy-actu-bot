@@ -34,7 +34,7 @@ VOICE_PITCH = os.getenv("POULPY_VOICE_PITCH", "+10Hz")
 
 # Durée minimale ciblée à 66.5s pour rester au-dessus de 1 min 05 s (65s)
 MIN_VIDEO_DURATION_SEC = float(os.getenv("MIN_VIDEO_DURATION_SEC", "66.5"))
-COVER_INTRO_SEC = 0.12  # 4 frames à 30 fps au début pour fixer la miniature TikTok
+COVER_INTRO_SEC = 0.12  # 4 frames à 30 fps en début de vidéo (0 ms) pour la miniature
 
 RSS_FEEDS = [
     ("Google News 1h", "https://news.google.com/rss/search?q=when:1h&hl=fr&gl=FR&ceid=FR:fr"),
@@ -1013,104 +1013,48 @@ def wait_for_public_url(url: str, retries: int = 10, delay_sec: int = 3) -> None
     )
 
 
-def unwrap_gql_type(type_obj: dict) -> tuple[str, bool]:
-    is_list = False
-    cur = type_obj or {}
-    while cur:
-        if cur.get("kind") == "LIST":
-            is_list = True
-        if cur.get("name"):
-            return cur["name"], is_list
-        cur = cur.get("ofType")
-    return "", is_list
+def try_upload_buffer_hosted_asset(graphql_url: str, token: str, video_url: str) -> str:
+    """Option de secours via uploads.buffer.com si Buffer exige un asset id hébergé."""
+    org_resp = requests.post(
+        graphql_url,
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        json={"query": "query { account { organizations { id } } }"},
+        timeout=20,
+    )
+    if org_resp.status_code != 200:
+        return ""
+    orgs = (((org_resp.json().get("data") or {}).get("account") or {}).get("organizations")) or []
+    if not orgs or not orgs[0].get("id"):
+        return ""
+    org_id = orgs[0]["id"]
 
-
-def build_buffer_asset_candidates(graphql_url: str, token: str, video_url: str, cover_url: str) -> list:
-    candidates = []
-    assets_expects_list = False
-    video_expects_list = False
-
-    introspection_query = """
-    query InspectBufferSchema {
-      createPost: __type(name: "CreatePostInput") {
-        inputFields {
-          name
-          type { kind name ofType { kind name ofType { kind name ofType { kind name } } } }
-        }
-      }
-      asset: __type(name: "AssetInput") {
-        inputFields {
-          name
-          type { kind name ofType { kind name ofType { kind name ofType { kind name } } } }
-        }
-      }
-    }
-    """
-    try:
-        ir = requests.post(
-            graphql_url,
-            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
-            json={"query": introspection_query},
-            timeout=15,
-        )
-        if ir.status_code == 200:
-            idata = ir.json().get("data") or {}
-            cp_fields = (idata.get("createPost") or {}).get("inputFields") or []
-            for f in cp_fields:
-                if f.get("name") == "assets":
-                    _, assets_expects_list = unwrap_gql_type(f.get("type") or {})
-
-            asset_fields = (idata.get("asset") or {}).get("inputFields") or []
-            for f in asset_fields:
-                if f.get("name") == "video":
-                    v_type_name, video_expects_list = unwrap_gql_type(f.get("type") or {})
-                    safe_name = re.sub(r"[^A-Za-z0-9_]", "", v_type_name)
-                    if safe_name and safe_name not in {"String", "URL"}:
-                        vr = requests.post(
-                            graphql_url,
-                            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
-                            json={"query": f'query {{ __type(name: "{safe_name}") {{ inputFields {{ name }} }} }}'},
-                            timeout=15,
-                        )
-                        if vr.status_code == 200:
-                            v_fields = {
-                                vf["name"]
-                                for vf in (((vr.json().get("data") or {}).get("__type") or {}).get("inputFields") or [])
-                                if vf.get("name")
-                            }
-                            print(f"[BUFFER SCHEMA] Champs détectés sur {safe_name} : {sorted(v_fields)}")
-                            v_obj = {}
-                            if "url" in v_fields:
-                                v_obj["url"] = video_url
-                            elif "sourceUrl" in v_fields:
-                                v_obj["sourceUrl"] = video_url
-                            if "thumbnailUrl" in v_fields:
-                                v_obj["thumbnailUrl"] = cover_url
-                            if v_obj:
-                                val = [v_obj] if video_expects_list else v_obj
-                                candidates.append({"video": val})
-                                if "thumbnailUrl" in v_obj:
-                                    only_url = {k: v for k, v in v_obj.items() if k != "thumbnailUrl"}
-                                    candidates.append({"video": [only_url] if video_expects_list else only_url})
-    except Exception as exc:
-        print(f"[BUFFER SCHEMA] Introspection ignorée ({exc})")
-
-    fallbacks = [
-        {"video": {"url": video_url, "thumbnailUrl": cover_url}},
-        {"video": {"url": video_url}},
-        {"video": {"url": video_url, "thumbnail": cover_url}},
-        {"video": {"url": video_url, "thumbnail": {"url": cover_url}}},
-        {"video": [{"url": video_url, "thumbnailUrl": cover_url}]},
-        {"video": [{"url": video_url}]},
-        {"video": video_url},
-    ]
-    for fb in fallbacks:
-        if fb not in candidates:
-            candidates.append(fb)
-
-    if assets_expects_list:
-        return [[c] for c in candidates] + candidates
-    return candidates + [[c] for c in candidates]
+    up_resp = requests.post(
+        "https://uploads.buffer.com/uploads/url",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "Prefer": "wait=55",
+        },
+        json={
+            "url": video_url,
+            "metadata": {
+                "filename": Path(video_url).name,
+                "organizationId": org_id,
+            },
+        },
+        timeout=70,
+    )
+    if up_resp.status_code in (200, 201):
+        asset_id = (up_resp.json() or {}).get("id", "")
+        if asset_id:
+            print(f"[BUFFER UPLOAD] Vidéo pré-hébergée sur Buffer (id={asset_id})")
+            return asset_id
+    elif up_resp.status_code == 202:
+        asset_id = (up_resp.json() or {}).get("id", "")
+        if asset_id:
+            time.sleep(10)
+            return asset_id
+    return ""
 
 
 def publish_via_buffer(video_url: str, cover_url: str, caption: str) -> None:
@@ -1178,10 +1122,22 @@ def publish_via_buffer(video_url: str, cover_url: str, caption: str) -> None:
     }
     """
 
-    asset_candidates = build_buffer_asset_candidates(graphql_url, token, video_url, cover_url)
-    last_schema_errors = None
+    # Formats conformes à la directive Buffer : pas de thumbnailUrl, mais metadata.thumbnailOffset = 0 ms
+    asset_candidates = [
+        {"video": {"url": video_url, "metadata": {"thumbnailOffset": 0}}},
+        {"video": {"url": video_url}},
+        [{"video": {"url": video_url, "metadata": {"thumbnailOffset": 0}}}],
+        [{"video": {"url": video_url}}],
+    ]
 
-    for idx, assets_payload in enumerate(asset_candidates, start=1):
+    last_error = None
+    tried_hosted_upload = False
+
+    idx = 0
+    while idx < len(asset_candidates):
+        assets_payload = asset_candidates[idx]
+        idx += 1
+
         variables = {
             "input": {
                 "channelId": channel_id,
@@ -1206,26 +1162,40 @@ def publish_via_buffer(video_url: str, cover_url: str, caption: str) -> None:
         except Exception:
             payload = {}
 
-        errors = payload.get("errors")
-        if errors:
-            err_str = json.dumps(errors, ensure_ascii=False)
-            if "input.assets" in err_str or "AssetInput" in err_str or "VideoAsset" in err_str:
-                last_schema_errors = errors
-                print(f"[BUFFER GRAPHQL] Essai format assets #{idx} non retenu, test du suivant...")
-                continue
-            raise RuntimeError(f"[BUFFER GRAPHQL] Erreur schéma : {errors}")
+        if payload.get("errors"):
+            last_error = payload["errors"]
+            print(f"[BUFFER GRAPHQL] Format #{idx} refusé par le schéma : {last_error}")
+            continue
 
         if resp.status_code >= 400:
             raise RuntimeError(f"[BUFFER GRAPHQL] HTTP {resp.status_code}: {resp.text}")
 
         result = (payload.get("data") or {}).get("createPost") or {}
-        if result.get("__typename") == "MutationError":
-            raise RuntimeError(f"[BUFFER GRAPHQL] Refus Buffer : {result.get('message')}")
+        typename = result.get("__typename", "")
 
-        print(f"[BUFFER GRAPHQL] Vidéo envoyée sur Buffer (format #{idx}) : {result}")
-        return
+        # Validation stricte : SEUL PostActionSuccess avec un objet post est un vrai succès
+        if typename == "PostActionSuccess" and result.get("post"):
+            print(
+                f"[BUFFER GRAPHQL] Post créé avec succès sur le canal ...{channel_id[-6:]} "
+                f"(mode={post_mode}) : {result['post']}"
+            )
+            return
 
-    raise RuntimeError(f"[BUFFER GRAPHQL] Aucun format assets accepté. Dernière erreur : {last_schema_errors}")
+        err_msg = result.get("message") or str(result)
+        last_error = f"{typename}: {err_msg}"
+        print(f"[BUFFER GRAPHQL] Essai #{idx} refusé ({last_error})")
+
+        if typename in {"LimitReachedError", "UnauthorizedError"}:
+            raise RuntimeError(f"[BUFFER GRAPHQL] Blocage compte Buffer -> {last_error}")
+
+        if not tried_hosted_upload and idx == len(asset_candidates):
+            tried_hosted_upload = True
+            hosted_id = try_upload_buffer_hosted_asset(graphql_url, token, video_url)
+            if hosted_id:
+                asset_candidates.append({"video": {"id": hosted_id, "metadata": {"thumbnailOffset": 0}}})
+                asset_candidates.append([{"video": {"id": hosted_id, "metadata": {"thumbnailOffset": 0}}}])
+
+    raise RuntimeError(f"[BUFFER GRAPHQL] Échec de création du post Buffer. Dernière erreur : {last_error}")
 
 
 async def step_generate() -> None:
