@@ -32,7 +32,7 @@ VOICE_NAME = os.getenv("POULPY_VOICE", "fr-FR-RemyMultilingualNeural")
 VOICE_RATE = os.getenv("POULPY_VOICE_RATE", "+4%")
 VOICE_PITCH = os.getenv("POULPY_VOICE_PITCH", "+10Hz")
 
-# Plancher garanti à 66.5s pour être toujours au-dessus de 1 min 05 s (65s)
+# Durée minimale ciblée à 66.5s pour rester au-dessus de 1 min 05 s (65s)
 MIN_VIDEO_DURATION_SEC = float(os.getenv("MIN_VIDEO_DURATION_SEC", "66.5"))
 COVER_INTRO_SEC = 0.12  # 4 frames à 30 fps au début pour fixer la miniature TikTok
 
@@ -353,7 +353,6 @@ Format JSON attendu :
     total_words = sum(len(s.get("text", "").split()) for s in plan.get("segments", []))
     print(f"[SCRIPT] Premier jet : {len(plan.get('segments', []))} segments, {total_words} mots.")
 
-    # Relance automatique si le texte est trop court afin d'atteindre > 1 min 05 s naturellement
     if total_words < 175 or len(plan.get("segments", [])) < 10:
         print("[SCRIPT] Texte un peu court pour 1m05s, enrichissement automatique via Groq...")
         try:
@@ -551,7 +550,6 @@ def extract_first_frame(video_path: Path) -> Path:
 
 
 def resolve_poulpy_png(pose: str) -> Path:
-    """Renvoie un PNG détouré (pour la miniature cover.png ou si aucune boucle vidéo n'existe)."""
     poulpy_dir = get_asset_subdir("poulpy", ("*.png", "*.jpg", "*.jpeg", "*.webp", "*.mp4", "*.webm"))
     poulpy_dir.mkdir(parents=True, exist_ok=True)
 
@@ -585,7 +583,6 @@ def resolve_poulpy_png(pose: str) -> Path:
 
 
 def export_greenscreen_kit() -> None:
-    """Prépare automatiquement les PNG de Poulpy sur fond vert #00FF00 prêts à animer en IA vidéo."""
     poulpy_dir = get_asset_subdir("poulpy", ("*.png", "*.jpg", "*.jpeg", "*.webp"))
     if not poulpy_dir.exists():
         return
@@ -601,7 +598,6 @@ def export_greenscreen_kit() -> None:
 
 
 def inspect_video_loop(video_path: Path) -> dict:
-    """Détecte automatiquement si une boucle vidéo Poulpy est transparente (.webm) ou sur fond vert/bleu (.mp4)."""
     codec = ""
     try:
         codec = subprocess.check_output(
@@ -664,7 +660,6 @@ def inspect_video_loop(video_path: Path) -> dict:
 
 
 def resolve_poulpy_visual(pose: str) -> tuple[Path, bool, dict]:
-    """Cherche d'abord une boucle vidéo animée (.mp4/.webm/.mov) pour l'émotion demandée, sinon le PNG."""
     loop_dirs = [
         get_asset_subdir("poulpy_loops", ("*.mp4", "*.webm", "*.mov")),
         get_asset_subdir("poulpy", ("*.mp4", "*.webm", "*.mov", "*.png")),
@@ -682,7 +677,6 @@ def resolve_poulpy_visual(pose: str) -> tuple[Path, bool, dict]:
         if v.stem.lower().startswith(pose.lower()):
             return v, True, inspect_video_loop(v)
 
-    # Si l'utilisateur n'a mis QUE des vidéos dans le dossier, on prend la première par défaut
     poulpy_dir = get_asset_subdir("poulpy", ("*.png", "*.jpg", "*.jpeg", "*.webp"))
     has_pngs = poulpy_dir.exists() and any(
         p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"} for p in poulpy_dir.iterdir() if p.is_file()
@@ -870,7 +864,6 @@ def render_video(plan: dict, ass_path: Path, out_mp4: Path) -> None:
         media_path, is_video, vid_meta = resolve_poulpy_visual(seg.get("pose", "serieux"))
         seg_clip = TEMP_DIR / f"seg_{i:02d}.mp4"
 
-        # Alternance zoom avant / zoom arrière sur le décor pour rythmer l'image
         if i % 2 == 0:
             z_expr = "min(zoom+0.0009,1.10)"
         else:
@@ -883,7 +876,6 @@ def render_video(plan: dict, ass_path: Path, out_mp4: Path) -> None:
         )
 
         if is_video:
-            # Niveau 2 : vraie boucle vidéo 3D de Poulpy (.mp4 fond vert/bleu ou .webm transparent)
             mode = vid_meta.get("mode", "alpha")
             hex_c = vid_meta.get("hex", "0x00FF00")
             dec_args = vid_meta.get("decoder_args", [])
@@ -907,7 +899,6 @@ def render_video(plan: dict, ass_path: Path, out_mp4: Path) -> None:
             )
             poulpy_input_args = ["-stream_loop", "-1", *dec_args, "-i", str(media_path)]
         else:
-            # Niveau 1 : animation Marionnette 2.5D vivante (rebond d'entrée + inclinaison + balancement)
             p_chain = (
                 "[1:v]format=rgba,scale=790:790,"
                 "rotate='0.045*sin(2*PI*t/1.8)':ow=900:oh=900:c=none[p]"
@@ -1022,6 +1013,106 @@ def wait_for_public_url(url: str, retries: int = 10, delay_sec: int = 3) -> None
     )
 
 
+def unwrap_gql_type(type_obj: dict) -> tuple[str, bool]:
+    is_list = False
+    cur = type_obj or {}
+    while cur:
+        if cur.get("kind") == "LIST":
+            is_list = True
+        if cur.get("name"):
+            return cur["name"], is_list
+        cur = cur.get("ofType")
+    return "", is_list
+
+
+def build_buffer_asset_candidates(graphql_url: str, token: str, video_url: str, cover_url: str) -> list:
+    candidates = []
+    assets_expects_list = False
+    video_expects_list = False
+
+    introspection_query = """
+    query InspectBufferSchema {
+      createPost: __type(name: "CreatePostInput") {
+        inputFields {
+          name
+          type { kind name ofType { kind name ofType { kind name ofType { kind name } } } }
+        }
+      }
+      asset: __type(name: "AssetInput") {
+        inputFields {
+          name
+          type { kind name ofType { kind name ofType { kind name ofType { kind name } } } }
+        }
+      }
+    }
+    """
+    try:
+        ir = requests.post(
+            graphql_url,
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            json={"query": introspection_query},
+            timeout=15,
+        )
+        if ir.status_code == 200:
+            idata = ir.json().get("data") or {}
+            cp_fields = (idata.get("createPost") or {}).get("inputFields") or []
+            for f in cp_fields:
+                if f.get("name") == "assets":
+                    _, assets_expects_list = unwrap_gql_type(f.get("type") or {})
+
+            asset_fields = (idata.get("asset") or {}).get("inputFields") or []
+            for f in asset_fields:
+                if f.get("name") == "video":
+                    v_type_name, video_expects_list = unwrap_gql_type(f.get("type") or {})
+                    safe_name = re.sub(r"[^A-Za-z0-9_]", "", v_type_name)
+                    if safe_name and safe_name not in {"String", "URL"}:
+                        vr = requests.post(
+                            graphql_url,
+                            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                            json={"query": f'query {{ __type(name: "{safe_name}") {{ inputFields {{ name }} }} }}'},
+                            timeout=15,
+                        )
+                        if vr.status_code == 200:
+                            v_fields = {
+                                vf["name"]
+                                for vf in (((vr.json().get("data") or {}).get("__type") or {}).get("inputFields") or [])
+                                if vf.get("name")
+                            }
+                            print(f"[BUFFER SCHEMA] Champs détectés sur {safe_name} : {sorted(v_fields)}")
+                            v_obj = {}
+                            if "url" in v_fields:
+                                v_obj["url"] = video_url
+                            elif "sourceUrl" in v_fields:
+                                v_obj["sourceUrl"] = video_url
+                            if "thumbnailUrl" in v_fields:
+                                v_obj["thumbnailUrl"] = cover_url
+                            if v_obj:
+                                val = [v_obj] if video_expects_list else v_obj
+                                candidates.append({"video": val})
+                                if "thumbnailUrl" in v_obj:
+                                    only_url = {k: v for k, v in v_obj.items() if k != "thumbnailUrl"}
+                                    candidates.append({"video": [only_url] if video_expects_list else only_url})
+    except Exception as exc:
+        print(f"[BUFFER SCHEMA] Introspection ignorée ({exc})")
+
+    fallbacks = [
+        {"video": {"url": video_url, "thumbnailUrl": cover_url}},
+        {"video": {"url": video_url}},
+        {"video": {"url": video_url, "thumbnail": cover_url}},
+        {"video": {"url": video_url, "thumbnail": {"url": cover_url}}},
+        {"video": [{"url": video_url, "thumbnailUrl": cover_url}]},
+        {"video": [{"url": video_url}]},
+        {"video": video_url},
+    ]
+    for fb in fallbacks:
+        if fb not in candidates:
+            candidates.append(fb)
+
+    if assets_expects_list:
+        return [[c] for c in candidates] + candidates
+    return candidates + [[c] for c in candidates]
+
+
 def publish_via_buffer(video_url: str, cover_url: str, caption: str) -> None:
     wait_for_public_url(video_url)
 
@@ -1086,43 +1177,55 @@ def publish_via_buffer(video_url: str, cover_url: str, caption: str) -> None:
       }
     }
     """
-    variables = {
-        "input": {
-            "channelId": channel_id,
-            "text": caption[:2150],
-            "schedulingType": "automatic",
-            "mode": post_mode,
-            "assets": {
-                "videos": [
-                    {
-                        "url": video_url,
-                        "thumbnailUrl": cover_url,
-                    }
-                ]
-            },
+
+    asset_candidates = build_buffer_asset_candidates(graphql_url, token, video_url, cover_url)
+    last_schema_errors = None
+
+    for idx, assets_payload in enumerate(asset_candidates, start=1):
+        variables = {
+            "input": {
+                "channelId": channel_id,
+                "text": caption[:2150],
+                "schedulingType": "automatic",
+                "mode": post_mode,
+                "assets": assets_payload,
+            }
         }
-    }
-    resp = requests.post(
-        graphql_url,
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-        },
-        json={"query": mutation, "variables": variables},
-        timeout=60,
-    )
-    if resp.status_code >= 400:
-        raise RuntimeError(f"[BUFFER GRAPHQL] HTTP {resp.status_code}: {resp.text}")
+        resp = requests.post(
+            graphql_url,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+            },
+            json={"query": mutation, "variables": variables},
+            timeout=60,
+        )
 
-    payload = resp.json()
-    if payload.get("errors"):
-        raise RuntimeError(f"[BUFFER GRAPHQL] Erreur schéma : {payload['errors']}")
+        try:
+            payload = resp.json()
+        except Exception:
+            payload = {}
 
-    result = (payload.get("data") or {}).get("createPost") or {}
-    if result.get("__typename") == "MutationError":
-        raise RuntimeError(f"[BUFFER GRAPHQL] Refus Buffer : {result.get('message')}")
+        errors = payload.get("errors")
+        if errors:
+            err_str = json.dumps(errors, ensure_ascii=False)
+            if "input.assets" in err_str or "AssetInput" in err_str or "VideoAsset" in err_str:
+                last_schema_errors = errors
+                print(f"[BUFFER GRAPHQL] Essai format assets #{idx} non retenu, test du suivant...")
+                continue
+            raise RuntimeError(f"[BUFFER GRAPHQL] Erreur schéma : {errors}")
 
-    print(f"[BUFFER GRAPHQL] Vidéo envoyée sur Buffer : {result}")
+        if resp.status_code >= 400:
+            raise RuntimeError(f"[BUFFER GRAPHQL] HTTP {resp.status_code}: {resp.text}")
+
+        result = (payload.get("data") or {}).get("createPost") or {}
+        if result.get("__typename") == "MutationError":
+            raise RuntimeError(f"[BUFFER GRAPHQL] Refus Buffer : {result.get('message')}")
+
+        print(f"[BUFFER GRAPHQL] Vidéo envoyée sur Buffer (format #{idx}) : {result}")
+        return
+
+    raise RuntimeError(f"[BUFFER GRAPHQL] Aucun format assets accepté. Dernière erreur : {last_schema_errors}")
 
 
 async def step_generate() -> None:
@@ -1167,7 +1270,6 @@ async def step_generate() -> None:
         seg["audio_dur"] = audio_dur
         raw_voice_total += audio_dur
 
-    # Garantie mathématique : durée finale toujours >= MIN_VIDEO_DURATION_SEC (66.5s par défaut, soit > 1m05s)
     default_pause = 0.28
     needed_total_pauses = MIN_VIDEO_DURATION_SEC - (COVER_INTRO_SEC + raw_voice_total)
     pad_each = max(default_pause, needed_total_pauses / max(1, len(segments)))
@@ -1252,7 +1354,7 @@ async def step_generate() -> None:
         encoding="utf-8",
     )
     final_dur = probe_duration(final_video)
-    print(f"[OK] Vidéo prête ({final_dur:.1f}s, soit > 1m05s) -> videos_ia/{video_filename}")
+    print(f"[OK] Vidéo prête ({final_dur:.1f}s) -> videos_ia/{video_filename}")
 
 
 def step_publish() -> None:
