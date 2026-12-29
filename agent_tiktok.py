@@ -175,14 +175,15 @@ def get_ranked_groq_models(client: Groq) -> list[str]:
             f"Aucun modèle de génération de texte disponible sur cette clé Groq. Liste reçue : {available}"
         )
 
+    # Priorité aux modèles à grand plafond de tokens (gpt-oss-120b, llama) avant qwen (souvent limité à 1000 OTPM en gratuit)
     preferred_patterns = [
         "llama-4",
         "llama-3.3",
-        "qwen",
         "gpt-oss-120b",
         "gpt-oss",
         "kimi",
         "moonshot",
+        "qwen",
         "deepseek",
         "llama",
         "gemma",
@@ -208,21 +209,35 @@ def get_ranked_groq_models(client: Groq) -> list[str]:
         if m not in ranked:
             ranked.append(m)
 
-    print(f"[GROQ] Ordre d'essai des modèles : {ranked[:4]}")
-    return ranked[:4]
+    print(f"[GROQ] Ordre d'essai des modèles : {ranked[:5]}")
+    return ranked[:5]
 
 
 def extract_json_object(raw_text: str) -> dict:
-    cleaned = re.sub(r"<think>.*?</think>", "", raw_text or "", flags=re.DOTALL).strip()
+    if not raw_text or not raw_text.strip():
+        raise ValueError("Réponse texte vide (message.content est vide).")
+    cleaned = re.sub(r"<think>.*?</think>", "", raw_text, flags=re.DOTALL).strip()
+    if "<think>" in cleaned and "{" in cleaned:
+        cleaned = cleaned[cleaned.find("{"):]
     cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
     cleaned = re.sub(r"\s*```$", "", cleaned).strip()
     try:
         return json.loads(cleaned)
     except json.JSONDecodeError:
-        match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
-        if match:
-            return json.loads(match.group(0))
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+        if start != -1 and end != -1 and end > start:
+            return json.loads(cleaned[start : end + 1])
         raise
+
+
+def _default_reasoning_effort(model_id: str) -> str | None:
+    low = model_id.lower()
+    if "gpt-oss" in low:
+        return "low"
+    if "qwen3" in low or "qwen-3" in low:
+        return "none"
+    return None
 
 
 def ask_groq_json(
@@ -231,42 +246,120 @@ def ask_groq_json(
     system_prompt: str,
     user_prompt: str,
     temperature: float = 0.4,
+    max_output_tokens: int = 3200,
+    min_needed_tokens: int = 850,
 ) -> dict:
+    create_fn = client.chat.completions.create
+    try:
+        sig_params = set(inspect.signature(create_fn).parameters.keys())
+    except Exception:
+        sig_params = {"model", "messages", "temperature", "max_tokens", "response_format", "extra_body"}
+
+    token_param = "max_completion_tokens" if "max_completion_tokens" in sig_params else "max_tokens"
+    has_native_effort = "reasoning_effort" in sig_params
+    has_extra_body = "extra_body" in sig_params
+
     last_error = None
+
     for model_id in candidate_models:
-        try:
-            resp = client.chat.completions.create(
-                model=model_id,
-                temperature=temperature,
-                response_format={"type": "json_object"},
-                messages=[
-                    {"role": "system", "content": system_prompt},
+        cur_max_tokens = max_output_tokens
+        effort = _default_reasoning_effort(model_id)
+        use_json_mode = True
+        waited_rate_limit = False
+
+        # Jusqu'à 4 tentatives adaptatives sur le même modèle (ex: ajustement OTPM, retrait reasoning_effort ou json_object)
+        for _ in range(4):
+            sys_content = system_prompt
+            if not use_json_mode:
+                sys_content += "\n\nRéponds UNIQUEMENT avec un objet JSON valide sur une seule ligne, sans texte autour."
+            if cur_max_tokens <= 1050 and min_needed_tokens >= 700:
+                sys_content += (
+                    "\nIMPORTANT : sois ultra-concis dans bg_prompt (5 mots anglais max) et compacte le JSON "
+                    "sans indentation pour tenir sous 900 tokens."
+                )
+
+            kwargs = {
+                "model": model_id,
+                "temperature": temperature,
+                token_param: cur_max_tokens,
+                "messages": [
+                    {"role": "system", "content": sys_content},
                     {"role": "user", "content": user_prompt},
                 ],
-            )
-            return extract_json_object(resp.choices[0].message.content)
-        except Exception as exc:
-            last_error = exc
-            err_msg = str(exc).lower()
-            if "response_format" in err_msg or "json_validate_failed" in err_msg or "400" in err_msg:
-                try:
-                    resp = client.chat.completions.create(
-                        model=model_id,
-                        temperature=temperature,
-                        messages=[
-                            {
-                                "role": "system",
-                                "content": system_prompt + "\n\nRéponds UNIQUEMENT avec un objet JSON valide, sans texte autour.",
-                            },
-                            {"role": "user", "content": user_prompt},
-                        ],
+            }
+            if use_json_mode:
+                kwargs["response_format"] = {"type": "json_object"}
+            if effort:
+                if has_native_effort:
+                    kwargs["reasoning_effort"] = effort
+                elif has_extra_body:
+                    kwargs["extra_body"] = {"reasoning_effort": effort}
+
+            try:
+                resp = create_fn(**kwargs)
+                choice = resp.choices[0]
+                finish_reason = getattr(choice, "finish_reason", "")
+                content = getattr(choice.message, "content", None) or ""
+
+                if not content.strip():
+                    has_reasoning = bool(getattr(choice.message, "reasoning", None))
+                    print(
+                        f"[GROQ] Contenu vide sur {model_id} (finish_reason={finish_reason}, "
+                        f"reasoning={has_reasoning}, max_tokens={cur_max_tokens}, effort={effort})"
                     )
-                    return extract_json_object(resp.choices[0].message.content)
-                except Exception as exc2:
-                    last_error = exc2
-                    print(f"[GROQ] Échec second essai sur {model_id} : {exc2}")
-            else:
-                print(f"[GROQ] Modèle {model_id} indisponible ({exc}), passage au suivant...")
+                    if finish_reason == "length" and cur_max_tokens < 4500:
+                        cur_max_tokens = min(4500, int(cur_max_tokens * 1.5))
+                        continue
+                    if use_json_mode:
+                        use_json_mode = False
+                        continue
+                    raise ValueError(f"Réponse vide sur {model_id} (finish_reason={finish_reason})")
+
+                return extract_json_object(content)
+
+            except Exception as exc:
+                last_error = exc
+                err_str = str(exc)
+                err_low = err_str.lower()
+
+                # 1. Paramètre reasoning_effort non supporté par ce modèle -> on le retire et on réessaie
+                if effort and ("reasoning_effort" in err_low or "reasoning" in err_low) and "400" in err_low:
+                    print(f"[GROQ] reasoning_effort='{effort}' refusé par {model_id}, retrait du paramètre...")
+                    effort = None
+                    continue
+
+                # 2. Plafond OTPM (Output Tokens Per Minute) ex: "Limit 1000, Requested 3200"
+                otpm_match = re.search(r"limit\s+(\d+),\s*requested\s+(\d+)", err_low)
+                if otpm_match and ("otpm" in err_low or "output tokens" in err_low or "max_tokens" in err_low):
+                    limit_val = int(otpm_match.group(1))
+                    if limit_val >= min_needed_tokens and cur_max_tokens > limit_val - 30:
+                        cur_max_tokens = max(min_needed_tokens, limit_val - 30)
+                        print(f"[GROQ] Ajustement max_tokens={cur_max_tokens} selon plafond OTPM ({limit_val}) sur {model_id}...")
+                        continue
+                    print(f"[GROQ] Plafond OTPM trop bas sur {model_id} (Limit {limit_val} < {min_needed_tokens}), modèle suivant...")
+                    break
+
+                # 3. Attente courte si rate-limit TPM temporaire ("Please try again in 4.2s")
+                if "429" in err_low and not waited_rate_limit:
+                    wait_match = re.search(r"try again in\s+(\d+(?:\.\d+)?)s", err_low)
+                    if wait_match:
+                        wait_s = float(wait_match.group(1))
+                        if wait_s <= 15.0:
+                            waited_rate_limit = True
+                            print(f"[GROQ] Pause rate-limit de {wait_s + 0.5:.1f}s sur {model_id}...")
+                            time.sleep(wait_s + 0.5)
+                            continue
+
+                # 4. Échec de validation JSON ou response_format non supporté -> essai sans json_object (+ plus de tokens si tronqué)
+                if use_json_mode and ("response_format" in err_low or "json_validate_failed" in err_low or "400" in err_low):
+                    print(f"[GROQ] Repli sans response_format sur {model_id} ({err_str[:160]})")
+                    use_json_mode = False
+                    if "json_validate_failed" in err_low and cur_max_tokens < 4200:
+                        cur_max_tokens = min(4200, cur_max_tokens + 800)
+                    continue
+
+                print(f"[GROQ] Modèle {model_id} indisponible ({err_str[:220]}), passage au suivant...")
+                break
 
     raise RuntimeError(f"Tous les modèles Groq testés ont échoué. Dernière erreur : {last_error}")
 
@@ -283,6 +376,8 @@ def select_and_script_news(candidates: list) -> tuple[dict, dict]:
         client=client,
         candidate_models=candidate_models,
         temperature=0.3,
+        max_output_tokens=450,
+        min_needed_tokens=150,
         system_prompt=(
             "Tu es le rédacteur en chef du compte TikTok 'Poulpy t'explique' (10k+ abonnés). "
             "Choisis l'actualité à plus fort potentiel de rétention à vulgariser en 1 minute 10 "
@@ -310,26 +405,27 @@ def select_and_script_news(candidates: list) -> tuple[dict, dict]:
         f"Titre : {chosen['title']}\n"
         f"Source : {chosen['source']}\n"
         f"Résumé RSS : {chosen['summary']}\n"
-        f"Contenu extrait : {article_text[:4500]}"
+        f"Contenu extrait : {article_text[:3600]}"
     )
 
     script_prompt = """
-Génère en JSON strict le paquet de production d'une vidéo TikTok 'Poulpy t'explique' de 68 à 74 secondes (ENTRE 215 ET 240 MOTS parlés au total).
+Génère en JSON strict le paquet de production d'une vidéo TikTok 'Poulpy t'explique' d'environ 1 minute 10 (~220 mots parlés au total).
+Ne perds surtout pas de temps à compter les mots un par un : écris naturellement avec un rythme oral fluide.
 Règles impératives :
 1. Utilise UNIQUEMENT les faits présents dans la source fournie (n'invente aucun chiffre absent du texte).
 2. Style 100 % ORAL et naturel pour synthèse vocale : phrases punchy, tutoiement ("tu"), connecteurs parlés naturels ("En gros,", "Concrètement,", "Le truc, c'est que...", "Résultat :"), virgules de respiration bien placées. Écris "euros" et "pour cent" en toutes lettres (jamais "€" ou "%") pour une diction fluide.
-3. Exactement 14 segments dans "segments" :
-   - Segment 1 (HOOK ÉCLAIR de 8 à 12 mots MAX, moins de 3 secondes) : question ou constat choc ultra-accrocheur qui finit par "Poulpy t'explique !"
-   - Segments 2 à 5 (15 à 18 mots chacun) : ce qui vient de tomber concrètement (qui, quoi, où, quand).
-   - Segments 6 à 10 (16 à 19 mots chacun) : pourquoi ça fait réagir, les chiffres ou mécanismes clés expliqués simplement.
-   - Segments 11 à 13 (15 à 18 mots chacun) : l'impact concret pour nous au quotidien ou le match des arguments.
-   - Segment 14 (12 à 16 mots) : question tranchée pour déclencher les avis en commentaires.
-4. "cover_title" : 2 ou 3 mots COURTS MAXIMUM en MAJUSCULES sans émoji (ex: "PRIX DU TRAIN", "L'IA AU BAC", "ALERTE MÉTÉO").
+3. 14 segments dans "segments" :
+   - Segment 1 (HOOK ÉCLAIR très court, ~10 mots, moins de 3 secondes) : question ou constat choc ultra-accrocheur qui finit par "Poulpy t'explique !"
+   - Segments 2 à 5 (1 à 2 phrases fluides, ~16 mots par segment) : ce qui vient de tomber concrètement (qui, quoi, où, quand).
+   - Segments 6 à 10 (1 à 2 phrases fluides, ~17 mots par segment) : pourquoi ça fait réagir, les chiffres ou mécanismes clés expliqués simplement.
+   - Segments 11 à 13 (1 à 2 phrases fluides, ~16 mots par segment) : l'impact concret pour nous au quotidien ou le match des arguments.
+   - Segment 14 (~14 mots) : question tranchée pour déclencher les avis en commentaires.
+4. "cover_title" : 2 ou 3 mots COURTS MAXIMUM en MAJUSCULES sans émoji (ex: "PRIX DU TRAIN", "PANNE SUR L'ISS", "ALERTE MÉTÉO").
 5. "theme_color" : une valeur parmi ["red_fire", "emerald_green", "neon_purple", "steel_blue"].
 6. "cover_pose" et chaque "pose" de segment : une valeur parmi ["choque", "blase", "content", "zen", "serieux", "question"]. Change de pose à chaque segment !
 7. "highlight_word" : 1 mot fort présent exactement dans "text" du segment à mettre en valeur à l'écran.
-8. "bg_prompt" : description en anglais d'un décor vertical 3D cinéma stylisé lié au segment, SANS texte ni poulpe ("3D stylized environment, vibrant cinematic lighting, shallow depth of field, no text, no characters...").
-9. "bg_query" : 2 mots anglais simples pour photo de secours (ex: "train station", "supermarket checkout").
+8. "bg_prompt" : courte description en anglais (8 à 12 mots) d'un décor lié au segment, SANS texte ni poulpe (ex: "modern supermarket checkout counter, dramatic warm light, no text, no characters").
+9. "bg_query" : 2 mots anglais simples pour photo de secours (ex: "train station", "space station").
 
 Format JSON attendu :
 {
@@ -342,7 +438,7 @@ Format JSON attendu :
       "text": "Les tickets de caisse bientôt finis pour de bon ? Poulpy t'explique !",
       "pose": "choque",
       "highlight_word": "finis",
-      "bg_prompt": "3D stylized modern supermarket checkout counter, dramatic warm lighting, shallow depth of field, no text, no characters",
+      "bg_prompt": "modern supermarket checkout counter, warm light, no text, no characters",
       "bg_query": "supermarket checkout"
     }
   ]
@@ -352,6 +448,8 @@ Format JSON attendu :
         client=client,
         candidate_models=candidate_models,
         temperature=0.5,
+        max_output_tokens=3200,
+        min_needed_tokens=850,
         system_prompt=script_prompt,
         user_prompt=source_context,
     )
@@ -359,19 +457,21 @@ Format JSON attendu :
     total_words = sum(len(s.get("text", "").split()) for s in plan.get("segments", []))
     print(f"[SCRIPT] Premier jet : {len(plan.get('segments', []))} segments, {total_words} mots.")
 
-    if total_words < 205 or len(plan.get("segments", [])) < 12:
-        print("[SCRIPT] Texte un peu court pour un débit naturel sur >1m05s, enrichissement Groq...")
+    if total_words < 185 or len(plan.get("segments", [])) < 11:
+        print("[SCRIPT] Texte un peu court pour >1m05s, enrichissement automatique via Groq...")
         try:
             plan = ask_groq_json(
                 client=client,
                 candidate_models=candidate_models,
                 temperature=0.5,
+                max_output_tokens=3400,
+                min_needed_tokens=900,
                 system_prompt=script_prompt,
                 user_prompt=(
                     f"{source_context}\n\n"
-                    f"ATTENTION : ton brouillon précédent ne faisait que {total_words} mots. "
-                    f"Garde un Segment 1 court (8-12 mots), mais développe les segments 2 à 14 pour obtenir "
-                    f"EXACTEMENT 14 segments totalisant entre 215 et 240 mots parlés fluides, sans inventer de faits."
+                    f"Ton premier jet était trop court ({total_words} mots). "
+                    f"Garde un Segment 1 très court, mais développe davantage chaque explication des segments 2 à 14 "
+                    f"avec deux phrases parlées complètes par segment pour atteindre environ 220 mots au total, sans inventer de faits."
                 ),
             )
             new_words = sum(len(s.get("text", "").split()) for s in plan.get("segments", []))
@@ -647,9 +747,11 @@ def inspect_video_loop(video_path: Path) -> dict:
     green_candidates = [c for c in corners if c[1] > 125 and c[1] > c[0] + 35 and c[1] > c[2] + 35]
     if len(green_candidates) >= 2:
         best = max(green_candidates, key=lambda c: c[1] - max(c[0], c[2]))
+        hex_val = f"0x{best[0]:02X}{best[1]:02X}{best[2]:02X}"
+        print(f"[POULPY VIDEO] {video_path.name} ({w}x{h}) -> fond vert détecté ({hex_val})")
         return {
             "mode": "greenscreen",
-            "hex": f"0x{best[0]:02X}{best[1]:02X}{best[2]:02X}",
+            "hex": hex_val,
             "decoder_args": decoder_args,
         }
 
