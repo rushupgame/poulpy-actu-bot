@@ -2,7 +2,7 @@ name: Poulpy Actu 6x Jour (Buffer)
 
 on:
   schedule:
-    # Heures UTC (~07h30, 10h00, 12h30, 16h00, 19h00 et 21h30 heure de Paris en hiver ; +1h en été)
+    # Heures UTC (07h30, 10h00, 12h30, 16h00, 19h00 et 21h30 à Paris en hiver ; +1h en été)
     - cron: '30 6 * * *'
     - cron: '0 9 * * *'
     - cron: '30 11 * * *'
@@ -20,12 +20,16 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: poulpy-tiktok-pipeline
+  cancel-in-progress: false
+
 jobs:
   run_poulpy_agent:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      DO_PUBLISH: ${{ github.event_name == 'schedule' && 'true' || inputs.publish_to_buffer }}
+      DO_PUBLISH: ${{ github.event_name == 'schedule' || inputs.publish_to_buffer == true || inputs.publish_to_buffer == 'true' }}
 
     steps:
       - name: Récupérer le dépôt
