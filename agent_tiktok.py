@@ -18,7 +18,7 @@ import feedparser
 import requests
 import trafilatura
 from groq import Groq
-from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 BASE_DIR = Path(__file__).resolve().parent
 VIDEOS_IA_DIR = BASE_DIR / "videos_ia"
@@ -50,6 +50,14 @@ THEME_PALETTES = {
     "neon_purple": ((145, 40, 220), (45, 10, 85)),
     "steel_blue": ((25, 115, 210), (10, 35, 80)),
 }
+
+# Tables de correspondance C (Pillow) pré-calculées pour le détourage vidéo fond vert / bleu
+LUT_INV_CORE = [0 if i >= 250 else 255 for i in range(256)]
+LUT_FG_INT = [255 if i <= 6 else 0 for i in range(256)]
+LUT_NEAR_MSK = [255 if i > 6 else 0 for i in range(256)]
+LUT_SOFT_CAP = [min(255, i + 18) for i in range(256)]
+LUT_DOM_75 = [255 if i >= 75 else 0 for i in range(256)]
+LUT_DOM_115 = [255 if i >= 115 else 0 for i in range(256)]
 
 
 def get_asset_subdir(subdir_name: str, patterns: tuple[str, ...]) -> Path:
@@ -175,7 +183,6 @@ def get_ranked_groq_models(client: Groq) -> list[str]:
             f"Aucun modèle de génération de texte disponible sur cette clé Groq. Liste reçue : {available}"
         )
 
-    # Priorité aux modèles à grand plafond de tokens (gpt-oss-120b, llama) avant qwen (souvent limité à 1000 OTPM en gratuit)
     preferred_patterns = [
         "llama-4",
         "llama-3.3",
@@ -267,7 +274,6 @@ def ask_groq_json(
         use_json_mode = True
         waited_rate_limit = False
 
-        # Jusqu'à 4 tentatives adaptatives sur le même modèle (ex: ajustement OTPM, retrait reasoning_effort ou json_object)
         for _ in range(4):
             sys_content = system_prompt
             if not use_json_mode:
@@ -322,13 +328,11 @@ def ask_groq_json(
                 err_str = str(exc)
                 err_low = err_str.lower()
 
-                # 1. Paramètre reasoning_effort non supporté par ce modèle -> on le retire et on réessaie
                 if effort and ("reasoning_effort" in err_low or "reasoning" in err_low) and "400" in err_low:
                     print(f"[GROQ] reasoning_effort='{effort}' refusé par {model_id}, retrait du paramètre...")
                     effort = None
                     continue
 
-                # 2. Plafond OTPM (Output Tokens Per Minute) ex: "Limit 1000, Requested 3200"
                 otpm_match = re.search(r"limit\s+(\d+),\s*requested\s+(\d+)", err_low)
                 if otpm_match and ("otpm" in err_low or "output tokens" in err_low or "max_tokens" in err_low):
                     limit_val = int(otpm_match.group(1))
@@ -339,7 +343,6 @@ def ask_groq_json(
                     print(f"[GROQ] Plafond OTPM trop bas sur {model_id} (Limit {limit_val} < {min_needed_tokens}), modèle suivant...")
                     break
 
-                # 3. Attente courte si rate-limit TPM temporaire ("Please try again in 4.2s")
                 if "429" in err_low and not waited_rate_limit:
                     wait_match = re.search(r"try again in\s+(\d+(?:\.\d+)?)s", err_low)
                     if wait_match:
@@ -350,7 +353,6 @@ def ask_groq_json(
                             time.sleep(wait_s + 0.5)
                             continue
 
-                # 4. Échec de validation JSON ou response_format non supporté -> essai sans json_object (+ plus de tokens si tronqué)
                 if use_json_mode and ("response_format" in err_low or "json_validate_failed" in err_low or "400" in err_low):
                     print(f"[GROQ] Repli sans response_format sur {model_id} ({err_str[:160]})")
                     use_json_mode = False
@@ -631,6 +633,8 @@ def remove_outer_white_bg(src_path: Path) -> Path:
                             elif white_corners >= 2 and a > 0 and r >= 232 and g >= 232 and b >= 232 and (max(r, g, b) - min(r, g, b)) <= 14:
                                 soft_a = max(0, min(a, int((250 - min(r, g, b)) * 12)))
                                 px[nx, ny] = (r, g, b, soft_a)
+                            elif green_corners >= 2 and a > 0 and g > max(r, b):
+                                px[nx, ny] = (r, max(r, b), b, a)
 
     bbox = img.getbbox()
     if bbox:
@@ -703,6 +707,257 @@ def export_greenscreen_kit() -> None:
             gs.convert("RGB").save(GREENSCREEN_DIR / f"{p.stem}_greenscreen.png", "PNG")
 
 
+def _read_exact_bytes(stream, size: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < size:
+        chunk = stream.read(size - len(buf))
+        if not chunk:
+            break
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def calibrate_chroma_thresholds(rgb_img: Image.Image, mode: str = "greenscreen") -> tuple[int, int]:
+    """Calibre dynamiquement les seuils de dominance vert/bleu sur les bords de la 1re frame."""
+    w, h = rgb_img.size
+    samples = []
+    step_x = max(1, w // 40)
+    step_y = max(1, h // 40)
+
+    def sample_pixel(x: int, y: int) -> None:
+        r, g, b = rgb_img.getpixel((x, y))
+        if mode == "bluescreen":
+            dom, other = b, max(r, g)
+        else:
+            dom, other = g, max(r, b)
+        if dom > other + 25:
+            samples.append(dom - other)
+
+    for x in range(2, max(3, w - 2), step_x):
+        for y in (2, min(h - 1, 8), max(0, h - 9), max(0, h - 3)):
+            sample_pixel(x, y)
+    for y in range(2, max(3, h - 2), step_y):
+        for x in (2, min(w - 1, 8), max(0, w - 9), max(0, w - 3)):
+            sample_pixel(x, y)
+
+    if not samples:
+        return 38, 72
+
+    samples.sort()
+    p10 = samples[max(0, int(len(samples) * 0.10))]
+    p50 = samples[len(samples) // 2]
+    # outer_thr : traverse le vignettage/ombres du fond vert sans franchir le contour de Poulpy
+    outer_thr = max(34, min(52, int(p10 * 0.45)))
+    # inner_thr : cible uniquement les poches de vert franc entre les tentacules
+    inner_thr = max(outer_thr + 22, min(95, int(p50 * 0.55)))
+    return outer_thr, inner_thr
+
+
+def build_chroma_luts(outer_thr: int, inner_thr: int) -> dict:
+    low_e = max(16, int(outer_thr * 0.46))
+    high_e = max(low_e + 18, outer_thr + 10)
+    edge_lut = [
+        255 if i <= low_e else (0 if i >= high_e else int(round(255 * (high_e - i) / (high_e - low_e))))
+        for i in range(256)
+    ]
+    return {
+        "edge_lut": edge_lut,
+        "lut_outer": [255 if i >= outer_thr else 0 for i in range(256)],
+        "lut_inner": [255 if i >= inner_thr else 0 for i in range(256)],
+    }
+
+
+def key_chroma_frame_pillow(
+    rgb_img: Image.Image,
+    luts: dict,
+    mode: str = "greenscreen",
+) -> Image.Image:
+    """
+    Détoure une frame RGB fond vert/bleu par dominance chromatique + flood-fill extérieur :
+    - L'intérieur de Poulpy (visage ombré, lunettes, yeux) reste verrouillé à alpha=255 (opaque).
+    - Le contour bénéficie d'un alpha progressif lissé et d'un despill anti-halo vert.
+    """
+    w, h = rgb_img.size
+    r, g, b = rgb_img.split()
+
+    if mode == "bluescreen":
+        dom = b
+        other_max = ImageChops.lighter(r, g)
+    else:
+        dom = g
+        other_max = ImageChops.lighter(r, b)
+
+    excess = ImageChops.subtract(dom, other_max)
+
+    sw = max(88, w // 6)
+    sh = max(88, h // 6)
+    small_exc = excess.resize((sw, sh), Image.Resampling.BILINEAR)
+    small_dom = dom.resize((sw, sh), Image.Resampling.BILINEAR)
+
+    cand_img = ImageChops.darker(small_exc.point(luts["lut_outer"]), small_dom.point(LUT_DOM_75))
+    seed_inner_img = ImageChops.darker(small_exc.point(luts["lut_inner"]), small_dom.point(LUT_DOM_115))
+
+    cand = bytearray(cand_img.tobytes())
+    inner_seeds = seed_inner_img.tobytes()
+    total_s = sw * sh
+    bg_mask = bytearray(total_s)
+    q = deque()
+    append_q = q.append
+    popleft_q = q.popleft
+
+    # 1. Amorçage depuis les 4 bords extérieurs
+    bot_offset = (sh - 1) * sw
+    for x in range(sw):
+        if cand[x]:
+            cand[x] = 0
+            bg_mask[x] = 255
+            append_q(x)
+        bi = bot_offset + x
+        if cand[bi]:
+            cand[bi] = 0
+            bg_mask[bi] = 255
+            append_q(bi)
+
+    sw_m1 = sw - 1
+    for y in range(1, sh - 1):
+        li = y * sw
+        if cand[li]:
+            cand[li] = 0
+            bg_mask[li] = 255
+            append_q(li)
+        ri = li + sw_m1
+        if cand[ri]:
+            cand[ri] = 0
+            bg_mask[ri] = 255
+            append_q(ri)
+
+    # 2. Amorçage des espaces fermés de vert/bleu pur (ex: entre deux tentacules)
+    pos = inner_seeds.find(255)
+    while pos != -1:
+        if cand[pos]:
+            cand[pos] = 0
+            bg_mask[pos] = 255
+            append_q(pos)
+        pos = inner_seeds.find(255, pos + 1)
+
+    # 3. Propagation 4-connexe rapide
+    sh_m1 = sh - 1
+    while q:
+        cur = popleft_q()
+        cx = cur % sw
+        cy = cur // sw
+        if cx > 0 and cand[cur - 1]:
+            cand[cur - 1] = 0
+            bg_mask[cur - 1] = 255
+            append_q(cur - 1)
+        if cx < sw_m1 and cand[cur + 1]:
+            cand[cur + 1] = 0
+            bg_mask[cur + 1] = 255
+            append_q(cur + 1)
+        if cy > 0 and cand[cur - sw]:
+            cand[cur - sw] = 0
+            bg_mask[cur - sw] = 255
+            append_q(cur - sw)
+        if cy < sh_m1 and cand[cur + sw]:
+            cand[cur + sw] = 0
+            bg_mask[cur + sw] = 255
+            append_q(cur + sw)
+
+    bg_blur_s = Image.frombytes("L", (sw, sh), bytes(bg_mask)).filter(ImageFilter.BoxBlur(1))
+    bg_band = bg_blur_s.resize((w, h), Image.Resampling.BILINEAR)
+
+    inv_core = bg_band.point(LUT_INV_CORE)
+    fg_interior = bg_band.point(LUT_FG_INT)
+    bg_near = bg_band.point(LUT_NEAR_MSK)
+
+    chroma_alpha = excess.point(luts["edge_lut"])
+    alpha = ImageChops.lighter(chroma_alpha, fg_interior)
+    alpha = ImageChops.darker(alpha, inv_core)
+    alpha = alpha.filter(ImageFilter.BoxBlur(1))
+
+    dom_strict = ImageChops.darker(dom, other_max)
+    dom_soft = ImageChops.darker(dom, other_max.point(LUT_SOFT_CAP))
+    dom_clean = Image.composite(dom_strict, dom_soft, bg_near)
+
+    if mode == "bluescreen":
+        return Image.merge("RGBA", (r, g, dom_clean, alpha))
+    return Image.merge("RGBA", (r, dom_clean, b, alpha))
+
+
+def prepare_keyed_video_loop(
+    video_path: Path,
+    mode: str,
+    decoder_args: list[str],
+    orig_size: tuple[int, int],
+) -> Path | None:
+    """Pré-détoure une boucle vidéo fond vert/bleu en fichier .mov RGBA sans perte mis en cache."""
+    cached_mov = TEMP_DIR / f"keyed_{video_path.stem}.mov"
+    if cached_mov.exists() and cached_mov.stat().st_size > 1024:
+        return cached_mov
+
+    orig_w, orig_h = orig_size
+    scale_factor = min(830.0 / max(1, orig_w), 830.0 / max(1, orig_h))
+    tw = max(2, (int(round(orig_w * scale_factor)) // 2) * 2)
+    th = max(2, (int(round(orig_h * scale_factor)) // 2) * 2)
+    frame_bytes_len = tw * th * 3
+
+    dec_cmd = [
+        "ffmpeg", "-v", "error",
+        *decoder_args, "-i", str(video_path),
+        "-t", "10",
+        "-vf", f"fps=30,scale={tw}:{th}",
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+    ]
+    enc_cmd = [
+        "ffmpeg", "-y", "-v", "error",
+        "-f", "rawvideo", "-pix_fmt", "rgba",
+        "-s", f"{tw}x{th}", "-r", "30", "-i", "-",
+        "-an", "-c:v", "qtrle", "-pix_fmt", "argb",
+        str(cached_mov),
+    ]
+
+    t0 = time.time()
+    dec_proc = None
+    enc_proc = None
+    try:
+        dec_proc = subprocess.Popen(dec_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        enc_proc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+        frames_done = 0
+        luts = None
+
+        while True:
+            raw_rgb = _read_exact_bytes(dec_proc.stdout, frame_bytes_len)
+            if len(raw_rgb) < frame_bytes_len:
+                break
+            rgb_img = Image.frombytes("RGB", (tw, th), raw_rgb)
+            if luts is None:
+                outer_thr, inner_thr = calibrate_chroma_thresholds(rgb_img, mode=mode)
+                luts = build_chroma_luts(outer_thr, inner_thr)
+            rgba_img = key_chroma_frame_pillow(rgb_img, luts, mode=mode)
+            enc_proc.stdin.write(rgba_img.tobytes())
+            frames_done += 1
+
+        enc_proc.stdin.close()
+        dec_proc.wait(timeout=30)
+        enc_proc.wait(timeout=60)
+
+        if frames_done > 0 and enc_proc.returncode == 0 and cached_mov.exists():
+            print(
+                f"[POULPY KEYER] {video_path.name} pré-détouré proprement "
+                f"({frames_done} frames {tw}x{th} en {time.time() - t0:.1f}s) -> {cached_mov.name}"
+            )
+            return cached_mov
+    except Exception as exc:
+        print(f"[POULPY KEYER] Repli filtre FFmpeg sur {video_path.name} ({exc})")
+        for proc in (enc_proc, dec_proc):
+            if proc and proc.poll() is None:
+                proc.kill()
+
+    cached_mov.unlink(missing_ok=True)
+    return None
+
+
 def inspect_video_loop(video_path: Path) -> dict:
     codec = ""
     try:
@@ -742,9 +997,9 @@ def inspect_video_loop(video_path: Path) -> dict:
     ]
 
     if sum(c[3] for c in corners) / 4 < 128:
-        return {"mode": "alpha", "hex": "0x00FF00", "decoder_args": decoder_args}
+        return {"mode": "alpha", "hex": "0x00FF00", "decoder_args": decoder_args, "size": (w, h)}
 
-    green_candidates = [c for c in corners if c[1] > 125 and c[1] > c[0] + 35 and c[1] > c[2] + 35]
+    green_candidates = [c for c in corners if c[1] > 115 and c[1] > c[0] + 30 and c[1] > c[2] + 30]
     if len(green_candidates) >= 2:
         best = max(green_candidates, key=lambda c: c[1] - max(c[0], c[2]))
         hex_val = f"0x{best[0]:02X}{best[1]:02X}{best[2]:02X}"
@@ -753,18 +1008,35 @@ def inspect_video_loop(video_path: Path) -> dict:
             "mode": "greenscreen",
             "hex": hex_val,
             "decoder_args": decoder_args,
+            "size": (w, h),
         }
 
-    blue_candidates = [c for c in corners if c[2] > 125 and c[2] > c[0] + 35 and c[2] > c[1] + 35]
+    blue_candidates = [c for c in corners if c[2] > 115 and c[2] > c[0] + 30 and c[2] > c[1] + 30]
     if len(blue_candidates) >= 2:
         best = max(blue_candidates, key=lambda c: c[2] - max(c[0], c[1]))
         return {
             "mode": "bluescreen",
             "hex": f"0x{best[0]:02X}{best[1]:02X}{best[2]:02X}",
             "decoder_args": decoder_args,
+            "size": (w, h),
         }
 
-    return {"mode": "opaque", "hex": "0x00FF00", "decoder_args": decoder_args}
+    return {"mode": "opaque", "hex": "0x00FF00", "decoder_args": decoder_args, "size": (w, h)}
+
+
+def _finalize_video_choice(chosen_video: Path) -> tuple[Path, bool, dict]:
+    meta = inspect_video_loop(chosen_video)
+    mode = meta.get("mode", "alpha")
+    if mode in {"greenscreen", "bluescreen"}:
+        keyed = prepare_keyed_video_loop(
+            chosen_video,
+            mode=mode,
+            decoder_args=meta.get("decoder_args", []),
+            orig_size=meta.get("size", (830, 830)),
+        )
+        if keyed is not None:
+            return keyed, True, {"mode": "alpha", "hex": "0x00FF00", "decoder_args": []}
+    return chosen_video, True, meta
 
 
 def resolve_poulpy_visual(pose: str) -> tuple[Path, bool, dict]:
@@ -783,14 +1055,14 @@ def resolve_poulpy_visual(pose: str) -> tuple[Path, bool, dict]:
 
     for v in found_videos:
         if v.stem.lower().startswith(pose.lower()):
-            return v, True, inspect_video_loop(v)
+            return _finalize_video_choice(v)
 
     poulpy_dir = get_asset_subdir("poulpy", ("*.png", "*.jpg", "*.jpeg", "*.webp"))
     has_pngs = poulpy_dir.exists() and any(
         p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"} for p in poulpy_dir.iterdir() if p.is_file()
     )
     if found_videos and not has_pngs:
-        return found_videos[0], True, inspect_video_loop(found_videos[0])
+        return _finalize_video_choice(found_videos[0])
 
     return resolve_poulpy_png(pose), False, {}
 
@@ -824,7 +1096,6 @@ def build_cover(bg_path: Path, cover_title: str, theme_color: str, cover_pose: s
     else:
         lines = [title]
 
-    # Choisit la taille maximale (jusqu'à 122px) qui tient dans 940px de large
     font_size = 122
     font = resolve_font(font_size)
     while font_size > 82:
@@ -930,7 +1201,6 @@ Style: Poulpy,Montserrat,82,&H00FFFFFF,&H000000FF,&H000D0D0D,&H96000000,-1,0,0,0
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
-    # Palette BGR TikTok : Jaune vif, Corail punchy, Cyan électrique
     palette = ("\\c&H0000EAFF&", "\\c&H003838FF&", "\\c&H00FFE500&")
     lines = [header.strip()]
 
@@ -951,7 +1221,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             else:
                 rendered_words.append(up_w)
 
-        # Rebond élastique franc à l'apparition (86% -> 106% -> 100%)
         pop_anim = "{\\fscx86\\fscy86\\t(0,65,\\fscx106\\fscy106)\\t(65,125,\\fscx100\\fscy100)}"
         text_payload = f"{pop_anim}{' '.join(rendered_words)}"
         lines.append(f"Dialogue: 0,{start_str},{end_str},Poulpy,,0,0,0,,{text_payload}")
@@ -992,7 +1261,6 @@ def render_video(plan: dict, ass_path: Path, out_mp4: Path) -> None:
         media_path, is_video, vid_meta = resolve_poulpy_visual(seg.get("pose", "serieux"))
         seg_clip = TEMP_DIR / f"seg_{i:02d}.mp4"
 
-        # 4 mouvements de caméra dynamiques alternés (punch-in, pull-back + pan, push + pan, tilt)
         cam_mode = i % 4
         if cam_mode == 0:
             z_expr = "if(lte(on,1),1.03,min(zoom+0.0019,1.18))"
@@ -1026,16 +1294,19 @@ def render_video(plan: dict, ass_path: Path, out_mp4: Path) -> None:
 
             if mode == "greenscreen":
                 p_chain = (
-                    f"[1:v]fps=30,format=rgba,colorkey={hex_c}:0.26:0.10,"
+                    f"[1:v]setpts=N/(30*TB),fps=30,format=rgba,chromakey={hex_c}:0.14:0.04,"
                     f"despill=type=green,scale=830:830:force_original_aspect_ratio=decrease[p]"
                 )
             elif mode == "bluescreen":
                 p_chain = (
-                    f"[1:v]fps=30,format=rgba,colorkey={hex_c}:0.26:0.10,"
+                    f"[1:v]setpts=N/(30*TB),fps=30,format=rgba,chromakey={hex_c}:0.14:0.04,"
                     f"despill=type=blue,scale=830:830:force_original_aspect_ratio=decrease[p]"
                 )
             else:
-                p_chain = "[1:v]fps=30,format=rgba,scale=830:830:force_original_aspect_ratio=decrease[p]"
+                p_chain = (
+                    "[1:v]setpts=N/(30*TB),fps=30,format=rgba,"
+                    "scale=830:830:force_original_aspect_ratio=decrease[p]"
+                )
 
             ov_chain = (
                 f"[bg][p]overlay=x='(W-w)/2+if(lt(t,0.15),{slide_dir}*(0.15-t)*240,0)':"
@@ -1107,7 +1378,6 @@ def render_video(plan: dict, ass_path: Path, out_mp4: Path) -> None:
     rel_fonts = fonts_dir.relative_to(BASE_DIR).as_posix()
     ass_filter = f"ass={rel_ass}:fontsdir={rel_fonts}"
 
-    # Chaîne audio Broadcast : coupe-bas + chaleur 210Hz + clarté 3.6kHz + compresseur
     voice_fx = (
         "highpass=f=85,"
         "equalizer=f=210:width_type=o:width=1.2:g=2.2,"
@@ -1116,7 +1386,6 @@ def render_video(plan: dict, ass_path: Path, out_mp4: Path) -> None:
     )
 
     if music_files:
-        # volume=1.92 compense la division par 2 de amix=inputs=2 pour garder une voix puissante
         subprocess.run(
             [
                 "ffmpeg", "-y",
@@ -1280,7 +1549,6 @@ def publish_via_buffer(video_url: str, cover_url: str, caption: str) -> None:
     }
     """
 
-    # Formats conformes à la directive Buffer : pas de thumbnailUrl, mais metadata.thumbnailOffset = 0 ms
     asset_candidates = [
         {"video": {"url": video_url, "metadata": {"thumbnailOffset": 0}}},
         {"video": {"url": video_url}},
@@ -1331,7 +1599,6 @@ def publish_via_buffer(video_url: str, cover_url: str, caption: str) -> None:
         result = (payload.get("data") or {}).get("createPost") or {}
         typename = result.get("__typename", "")
 
-        # Validation stricte : SEUL PostActionSuccess avec un objet post est un vrai succès
         if typename == "PostActionSuccess" and result.get("post"):
             print(
                 f"[BUFFER GRAPHQL] Post créé avec succès sur le canal ...{channel_id[-6:]} "
@@ -1398,7 +1665,6 @@ async def step_generate() -> None:
         seg["audio_dur"] = audio_dur
         raw_voice_total += audio_dur
 
-    # Edge-TTS inclut déjà ~0.22s de silence en fin de piste : 0.06s suffit pour une respiration naturelle
     base_pauses = [0.16 if idx == 0 else 0.06 for idx in range(len(segments))]
     extra_needed = max(0.0, MIN_VIDEO_DURATION_SEC - (COVER_INTRO_SEC + raw_voice_total + sum(base_pauses)))
     extra_per_seg = extra_needed / max(1, len(segments))
@@ -1414,7 +1680,6 @@ async def step_generate() -> None:
             step = seg["audio_dur"] / max(1, len(raw_words))
             wt = [{"word": w, "start": k * step, "end": (k + 1) * step} for k, w in enumerate(raw_words)]
 
-        # Groupes courts (max 3 mots / 15 caractères) adaptés à la police 82px
         grouped = []
         cur_grp = []
         cur_len = 0
@@ -1435,7 +1700,6 @@ async def step_generate() -> None:
             raw_end = cursor + grp[-1]["end"] + 0.10
             if k + 1 < len(grouped):
                 next_start = cursor + grouped[k + 1][0]["start"]
-                # Verrouille la fin sur le début du suivant : aucun chevauchement ni saut vertical
                 if next_start - (cursor + grp[-1]["end"]) < 0.24:
                     c_end = next_start
                 else:
