@@ -1,0 +1,852 @@
+import argparse
+import asyncio
+import base64
+import calendar
+import inspect
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+import edge_tts
+import feedparser
+import requests
+import trafilatura
+from groq import Groq
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
+
+BASE_DIR = Path(__file__).resolve().parent
+ASSETS_DIR = BASE_DIR / "assets"
+POULPY_DIR = ASSETS_DIR / "poulpy"
+FONTS_DIR = ASSETS_DIR / "fonts"
+MUSIC_DIR = ASSETS_DIR / "music"
+VIDEOS_IA_DIR = BASE_DIR / "videos_ia"
+HISTORY_PATH = BASE_DIR / "data" / "history.json"
+OUTPUT_DIR = BASE_DIR / "output"
+TEMP_DIR = OUTPUT_DIR / "temp"
+PENDING_POST_PATH = OUTPUT_DIR / "pending_post.json"
+
+VOICE_NAME = os.getenv("POULPY_VOICE", "fr-FR-RemyMultilingualNeural")
+VOICE_RATE = os.getenv("POULPY_VOICE_RATE", "+8%")
+VOICE_PITCH = os.getenv("POULPY_VOICE_PITCH", "+10Hz")
+GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+
+COVER_INTRO_SEC = 0.12  # 4 frames à 30 fps au début pour fixer la miniature TikTok
+
+RSS_FEEDS = [
+    ("Google News 1h", "https://news.google.com/rss/search?q=when:1h&hl=fr&gl=FR&ceid=FR:fr"),
+    ("Franceinfo", "https://www.francetvinfo.fr/titres.rss"),
+    ("20 Minutes", "https://www.20minutes.fr/feeds/rss-une.xml"),
+    ("BFMTV", "https://www.bfmtv.com/rss/news-24-7/"),
+    ("Numerama", "https://www.numerama.com/feed/"),
+]
+
+THEME_PALETTES = {
+    "red_fire": ((210, 35, 25), (90, 10, 10)),
+    "emerald_green": ((25, 165, 95), (10, 60, 35)),
+    "neon_purple": ((145, 40, 220), (45, 10, 85)),
+    "steel_blue": ((25, 115, 210), (10, 35, 80)),
+}
+
+
+def load_history() -> list:
+    if HISTORY_PATH.exists():
+        try:
+            return json.loads(HISTORY_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            return []
+    return []
+
+
+def save_history(history: list, item: dict) -> None:
+    HISTORY_PATH.parent.mkdir(parents=True, exist_ok=True)
+    history.append(item)
+    HISTORY_PATH.write_text(
+        json.dumps(history[-60:], ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+
+def cleanup_old_transit_videos(max_age_hours: int = 48) -> None:
+    VIDEOS_IA_DIR.mkdir(parents=True, exist_ok=True)
+    cutoff = time.time() - (max_age_hours * 3600)
+    for path in VIDEOS_IA_DIR.iterdir():
+        if path.name.lower() in {"readme.md", ".gitkeep"}:
+            continue
+        if path.is_file() and path.stat().st_mtime < cutoff:
+            path.unlink(missing_ok=True)
+            print(f"[CLEANUP] Ancien fichier supprimé : {path.name}")
+
+
+def fetch_fresh_news(history: list) -> list:
+    seen_urls = {h.get("url", "") for h in history}
+    seen_slugs = {h.get("topic_slug", "").lower() for h in history}
+    now = time.time()
+
+    def collect(max_age_minutes: int) -> list:
+        candidates = []
+        for source_name, feed_url in RSS_FEEDS:
+            try:
+                parsed = feedparser.parse(feed_url)
+            except Exception as exc:
+                print(f"[RSS] Erreur sur {source_name}: {exc}")
+                continue
+
+            for entry in parsed.entries[:20]:
+                title = entry.get("title", "").strip()
+                link = entry.get("link", "").strip()
+                summary = re.sub(r"<[^>]+>", " ", entry.get("summary", "")).strip()
+                if not title or link in seen_urls:
+                    continue
+
+                if entry.get("published_parsed"):
+                    pub_ts = calendar.timegm(entry.published_parsed)
+                    age_min = (now - pub_ts) / 60.0
+                    if age_min > max_age_minutes or age_min < -15:
+                        continue
+                elif source_name != "Google News 1h":
+                    continue
+
+                norm_title = re.sub(r"\W+", " ", title.lower()).strip()
+                if any(slug and slug in norm_title for slug in seen_slugs):
+                    continue
+
+                candidates.append({
+                    "source": source_name,
+                    "title": title,
+                    "url": link,
+                    "summary": summary[:400],
+                })
+        return candidates
+
+    fresh = collect(max_age_minutes=90)
+    if len(fresh) < 4:
+        print("[RSS] Heure creuse détectée, élargissement à 240 minutes.")
+        fresh = collect(max_age_minutes=240)
+    if not fresh:
+        raise RuntimeError("Aucune actualité récente non traitée trouvée dans les flux RSS.")
+    return fresh[:18]
+
+
+def select_and_script_news(candidates: list) -> tuple[dict, dict]:
+    client = Groq(api_key=os.environ["GROQ_API_KEY"])
+
+    numbered = "\n".join(
+        f"{idx}. [{c['source']}] {c['title']} — {c['summary']}"
+        for idx, c in enumerate(candidates)
+    )
+    pick_resp = client.chat.completions.create(
+        model=GROQ_MODEL,
+        temperature=0.3,
+        response_format={"type": "json_object"},
+        messages=[
+            {
+                "role": "system",
+                "content": (
+                    "Tu es le rédacteur en chef du compte TikTok 'Poulpy t'explique' (10k+ abonnés). "
+                    "Choisis l'actualité la plus intéressante à vulgariser en 60 secondes "
+                    "(vie quotidienne, tech, argent, météo, sport, société, science, insolite). "
+                    "Écarte les faits divers sanglants, attentats ou drames violents. "
+                    "Réponds en JSON : {\"selected_index\": int, \"topic_slug\": \"2-3 mots clés minuscules\"}."
+                ),
+            },
+            {"role": "user", "content": f"Voici les actus fraîches :\n{numbered}"},
+        ],
+    )
+    pick_data = json.loads(pick_resp.choices[0].message.content)
+    idx = max(0, min(len(candidates) - 1, int(pick_data.get("selected_index", 0))))
+    chosen = candidates[idx]
+    chosen["topic_slug"] = pick_data.get("topic_slug", chosen["title"][:30].lower())
+    print(f"[ACTU RETENUE] {chosen['title']} ({chosen['source']})")
+
+    article_text = ""
+    try:
+        downloaded = trafilatura.fetch_url(chosen["url"])
+        if downloaded:
+            article_text = trafilatura.extract(downloaded) or ""
+    except Exception as exc:
+        print(f"[TRAFILATURA] Extraction partielle : {exc}")
+
+    source_context = (
+        f"Titre : {chosen['title']}\n"
+        f"Source : {chosen['source']}\n"
+        f"Résumé RSS : {chosen['summary']}\n"
+        f"Contenu extrait : {article_text[:3500]}"
+    )
+
+    script_prompt = """
+Génère en JSON strict tout le paquet de production d'une vidéo TikTok 'Poulpy t'explique' de 62 secondes (~165 à 180 mots au total).
+Règles impératives :
+1. Utilise UNIQUEMENT les faits présents dans la source fournie (n'invente aucun chiffre absent du texte).
+2. Ton dynamique, clair, tutoiement ("tu"), vulgarisation intelligente comme un ami qui résume l'actu qui vient de tomber.
+3. Exactement 10 segments dans "segments" (~16 à 18 mots par segment) :
+   - Segment 1 : question ou constat choc qui se termine par "Poulpy t'explique !"
+   - Segments 2 à 4 : ce qui vient d'être annoncé concrètement.
+   - Segments 5 à 9 : pourquoi ça fait réagir et ce que ça change au quotidien.
+   - Segment 10 : question ouverte tranchée pour lancer le débat en commentaire.
+4. "cover_title" : 2 ou 3 mots MAXIMUM en MAJUSCULES sans émoji (ex: "PRIX DU TRAIN", "L'IA AU BAC", "ALERTE MÉTÉO").
+5. "theme_color" : une valeur parmi ["red_fire", "emerald_green", "neon_purple", "steel_blue"].
+6. "cover_pose" et chaque "pose" de segment : une valeur parmi ["choque", "blase", "content", "zen", "serieux", "question"].
+7. "bg_prompt" : description en anglais d'un décor vertical stylisé 3D cinéma lié au segment, SANS texte ni personnage poulpe ("3D stylized environment, cinematic lighting, shallow depth of field, no text, no characters...").
+8. "bg_query" : 2 mots anglais simples décrivant le thème pour recherche photo de secours (ex: "supermarket checkout", "train station").
+
+Format JSON attendu :
+{
+  "cover_title": "FIN DES TICKETS",
+  "theme_color": "emerald_green",
+  "cover_pose": "choque",
+  "caption_seo": "Accroche SEO...\n\n📌 Ce qu'il faut retenir :\n• Point 1\n• Point 2\n• Point 3\n\nSource : ...\nTu trouves ça logique ou abusé ? 👇\n\n#poulpytexplique #actualites #decryptage #france #info",
+  "segments": [
+    {
+      "text": "Les tickets papier bientôt finis en caisse ? Poulpy t'explique !",
+      "pose": "choque",
+      "emoji": "🧾",
+      "highlight_word": "finis",
+      "bg_prompt": "3D stylized modern supermarket checkout counter, dramatic warm lighting, shallow depth of field, no text, no characters",
+      "bg_query": "supermarket checkout"
+    }
+  ]
+}
+"""
+    script_resp = client.chat.completions.create(
+        model=GROQ_MODEL,
+        temperature=0.5,
+        response_format={"type": "json_object"},
+        messages=[
+            {"role": "system", "content": script_prompt},
+            {"role": "user", "content": source_context},
+        ],
+    )
+    plan = json.loads(script_resp.choices[0].message.content)
+    return chosen, plan
+
+
+def generate_bg_image(prompt: str, bg_query: str, theme_color: str, dest: Path) -> Path:
+    cf_account = os.getenv("CF_ACCOUNT_ID", "").strip()
+    cf_token = os.getenv("CF_API_TOKEN", "").strip()
+
+    # 1. Génération principale via Cloudflare Workers AI (Flux-1-Schnell)
+    if cf_account and cf_token:
+        cf_url = (
+            f"https://api.cloudflare.com/client/v4/accounts/{cf_account}"
+            f"/ai/run/@cf/black-forest-labs/flux-1-schnell"
+        )
+        full_prompt = f"{prompt}, vertical 9:16 composition, 3d stylized render, cinematic lighting"
+        try:
+            resp = requests.post(
+                cf_url,
+                headers={"Authorization": f"Bearer {cf_token}"},
+                json={"prompt": full_prompt, "steps": 4},
+                timeout=45,
+            )
+            if resp.status_code != 200:
+                resp = requests.post(
+                    cf_url,
+                    headers={"Authorization": f"Bearer {cf_token}"},
+                    json={"prompt": full_prompt},
+                    timeout=45,
+                )
+            if resp.status_code == 200:
+                ctype = resp.headers.get("Content-Type", "")
+                if "application/json" in ctype:
+                    b64 = resp.json().get("result", {}).get("image", "")
+                    raw_bytes = base64.b64decode(b64)
+                else:
+                    raw_bytes = resp.content
+                img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+                img = ImageOps.fit(img, (1080, 1920), method=Image.Resampling.LANCZOS)
+                img.save(dest, "JPEG", quality=92)
+                return dest
+            print(f"[CLOUDFLARE AI] Code {resp.status_code}: {resp.text[:180]}")
+        except Exception as exc:
+            print(f"[CLOUDFLARE AI] Indisponible, passage au secours ({exc})")
+
+    # 2. Secours photo gratuit via Pixabay (optionnel)
+    pixabay_key = os.getenv("PIXABAY_API_KEY", "").strip()
+    if pixabay_key:
+        try:
+            r = requests.get(
+                "https://pixabay.com/api/",
+                params={
+                    "key": pixabay_key,
+                    "q": (bg_query or "news")[:90],
+                    "orientation": "vertical",
+                    "image_type": "photo",
+                    "safesearch": "true",
+                    "per_page": 5,
+                },
+                timeout=20,
+            )
+            if r.status_code == 200:
+                hits = r.json().get("hits", [])
+                if hits:
+                    img_url = hits[0].get("largeImageURL") or hits[0].get("webformatURL")
+                    img_bytes = requests.get(img_url, timeout=20).content
+                    img = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+                    img = ImageOps.fit(img, (1080, 1920), method=Image.Resampling.LANCZOS)
+                    img = img.filter(ImageFilter.GaussianBlur(radius=3))
+                    img.save(dest, "JPEG", quality=90)
+                    return dest
+        except Exception as exc:
+            print(f"[PIXABAY] Fallback dégradé ({exc})")
+
+    # 3. Secours local par dégradé thématique
+    top_c, bot_c = THEME_PALETTES.get(theme_color, THEME_PALETTES["red_fire"])
+    grad = Image.new("RGB", (1080, 1920))
+    draw = ImageDraw.Draw(grad)
+    for y in range(1920):
+        ratio = y / 1919
+        c = tuple(int(top_c[i] * (1 - ratio) + bot_c[i] * ratio) for i in range(3))
+        draw.line([(0, y), (1080, y)], fill=c)
+    grad.save(dest, "JPEG", quality=90)
+    return dest
+
+
+def resolve_font(size: int) -> ImageFont.FreeTypeFont:
+    candidates = [
+        FONTS_DIR / "Montserrat-ExtraBold.ttf",
+        FONTS_DIR / "Montserrat-Black.ttf",
+        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
+    ]
+    for path in candidates:
+        if path.exists():
+            return ImageFont.truetype(str(path), size=size)
+    return ImageFont.load_default()
+
+
+def resolve_poulpy_png(pose: str) -> Path:
+    exact = POULPY_DIR / f"{pose}.png"
+    if exact.exists():
+        return exact
+    existing = sorted(POULPY_DIR.glob("*.png"))
+    if existing:
+        return existing[0]
+    fallback = TEMP_DIR / "placeholder_poulpy.png"
+    if not fallback.exists():
+        img = Image.new("RGBA", (900, 900), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        d.ellipse((100, 100, 800, 800), fill=(245, 130, 165, 255), outline=(40, 20, 30, 255), width=12)
+        img.save(fallback, "PNG")
+    return fallback
+
+
+def build_cover(bg_path: Path, cover_title: str, theme_color: str, cover_pose: str, out_path: Path) -> None:
+    base = Image.open(bg_path).convert("RGBA")
+    top_c, bot_c = THEME_PALETTES.get(theme_color, THEME_PALETTES["red_fire"])
+
+    tint = Image.new("RGBA", (1080, 1920), (*top_c, 115))
+    base = Image.alpha_composite(base, tint)
+
+    vignette = Image.new("RGBA", (1080, 1920), (0, 0, 0, 0))
+    vdraw = ImageDraw.Draw(vignette)
+    for y in range(1150, 1920):
+        alpha = int(200 * ((y - 1150) / 770))
+        vdraw.line([(0, y), (1080, y)], fill=(*bot_c, alpha))
+    base = Image.alpha_composite(base, vignette)
+
+    poulpy = Image.open(resolve_poulpy_png(cover_pose)).convert("RGBA")
+    poulpy.thumbnail((960, 960), Image.Resampling.LANCZOS)
+    px = (1080 - poulpy.width) // 2
+    py = 310
+    base.alpha_composite(poulpy, (px, py))
+
+    draw = ImageDraw.Draw(base)
+    title = cover_title.upper().strip()
+    words = title.split()
+    if len(words) >= 3:
+        lines = [" ".join(words[:2]), " ".join(words[2:])]
+    elif len(title) > 13 and len(words) == 2:
+        lines = words
+    else:
+        lines = [title]
+
+    font = resolve_font(108 if max(len(l) for l in lines) <= 12 else 88)
+    y_text = 1380 if len(lines) == 2 else 1440
+    for line in lines:
+        bbox = draw.textbbox((0, 0), line, font=font, stroke_width=10)
+        tw = bbox[2] - bbox[0]
+        tx = (1080 - tw) // 2
+        draw.text((tx, y_text + 8), line, font=font, fill=(0, 0, 0, 180), stroke_width=10, stroke_fill=(0, 0, 0, 180))
+        draw.text((tx, y_text), line, font=font, fill=(255, 255, 255, 255), stroke_width=9, stroke_fill=(15, 15, 15, 255))
+        y_text += 120
+
+    base.convert("RGB").save(out_path, "PNG")
+
+
+async def synthesize_segment_tts(text: str, mp3_path: Path) -> list[dict]:
+    kwargs = {"text": text, "voice": VOICE_NAME, "rate": VOICE_RATE, "pitch": VOICE_PITCH}
+    if "boundary" in inspect.signature(edge_tts.Communicate.__init__).parameters:
+        kwargs["boundary"] = "WordBoundary"
+
+    communicate = edge_tts.Communicate(**kwargs)
+    words = []
+    audio_bytes = bytearray()
+
+    async for chunk in communicate.stream():
+        ctype = chunk.get("type")
+        if ctype == "audio":
+            audio_bytes.extend(chunk["data"])
+        elif ctype == "WordBoundary":
+            start_s = chunk["offset"] / 10_000_000.0
+            dur_s = max(0.08, chunk["duration"] / 10_000_000.0)
+            words.append({"word": chunk["text"], "start": start_s, "end": start_s + dur_s})
+
+    mp3_path.write_bytes(bytes(audio_bytes))
+    return words
+
+
+def probe_duration(media_path: Path) -> float:
+    out = subprocess.check_output(
+        [
+            "ffprobe", "-v", "error",
+            "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1",
+            str(media_path),
+        ],
+        text=True,
+    ).strip()
+    return float(out)
+
+
+def format_ass_time(seconds: float) -> str:
+    seconds = max(0.0, seconds)
+    h = int(seconds // 3600)
+    m = int((seconds % 3600) // 60)
+    s = int(seconds % 60)
+    cs = int(round((seconds - int(seconds)) * 100))
+    if cs == 100:
+        s += 1
+        cs = 0
+    return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
+
+
+def escape_ass(text: str) -> str:
+    return text.replace("\\", "").replace("{", "(").replace("}", ")")
+
+
+def write_ass_subtitles(all_chunks: list[dict], ass_path: Path) -> None:
+    header = """[Script Info]
+ScriptType: v4.00+
+PlayResX: 1080
+PlayResY: 1920
+WrapStyle: 2
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Poulpy,Montserrat,78,&H00FFFFFF,&H000000FF,&H00101010,&H80000000,-1,0,0,0,100,100,1,0,1,8,3,2,70,70,490,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+    lines = [header.strip()]
+    for idx, ch in enumerate(all_chunks):
+        start_str = format_ass_time(ch["start"])
+        end_str = format_ass_time(ch["end"])
+        hi_clean = re.sub(r"\W+", "", ch["highlight"].lower())
+        color_tag = "\\c&H003333FF&" if idx % 2 == 0 else "\\c&H00FFE500&"
+
+        rendered_words = []
+        for w in ch["words"]:
+            clean_w = re.sub(r"\W+", "", w.lower())
+            up_w = escape_ass(w.upper())
+            if (hi_clean and clean_w == hi_clean) or any(c.isdigit() for c in w):
+                rendered_words.append(f"{{{color_tag}}}{up_w}{{\\c&H00FFFFFF&}}")
+            else:
+                rendered_words.append(up_w)
+
+        prefix_emoji = f"{ch['emoji']}\\N" if ch.get("show_emoji") and ch.get("emoji") else ""
+        pop_anim = "{\\fscx108\\fscy108\\t(0,90,\\fscx100\\fscy100)}"
+        text_payload = f"{pop_anim}{prefix_emoji}{' '.join(rendered_words)}"
+        lines.append(f"Dialogue: 0,{start_str},{end_str},Poulpy,,0,0,0,,{text_payload}")
+
+    ass_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def render_video(plan: dict, ass_path: Path, out_mp4: Path) -> None:
+    cover_png = OUTPUT_DIR / "cover.png"
+    cover_clip = TEMP_DIR / "cover_clip.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-loop", "1", "-i", str(cover_png),
+            "-t", f"{COVER_INTRO_SEC:.2f}", "-r", "30",
+            "-vf", "scale=1080:1920,format=yuv420p",
+            "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+            str(cover_clip),
+        ],
+        check=True,
+    )
+
+    cover_wav = TEMP_DIR / "cover_silence.wav"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
+            "-t", f"{COVER_INTRO_SEC:.2f}", str(cover_wav),
+        ],
+        check=True,
+    )
+
+    video_clips = [cover_clip]
+    audio_wavs = [cover_wav]
+
+    for i, seg in enumerate(plan["segments"]):
+        dur = seg["final_dur"]
+        frames = max(15, int(round(dur * 30)))
+        bg_path = seg["bg_path"]
+        poulpy_png = resolve_poulpy_png(seg.get("pose", "serieux"))
+        seg_clip = TEMP_DIR / f"seg_{i:02d}.mp4"
+
+        vf_complex = (
+            f"[0:v]scale=1200:2134,"
+            f"zoompan=z='min(zoom+0.0007,1.08)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+            f"d={frames}:s=1080x1920:fps=30[bg];"
+            f"[1:v]format=rgba,scale=760:-1[p];"
+            f"[bg][p]overlay=(W-w)/2:350+14*sin(2*PI*t/2.4):shortest=1,format=yuv420p[v]"
+        )
+        subprocess.run(
+            [
+                "ffmpeg", "-y",
+                "-i", str(bg_path),
+                "-loop", "1", "-i", str(poulpy_png),
+                "-filter_complex", vf_complex,
+                "-map", "[v]", "-t", f"{dur:.3f}", "-r", "30",
+                "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+                str(seg_clip),
+            ],
+            check=True,
+        )
+        video_clips.append(seg_clip)
+
+        seg_wav = TEMP_DIR / f"seg_{i:02d}.wav"
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-i", str(seg["mp3_path"]),
+                "-af", "apad", "-t", f"{dur:.3f}",
+                "-ar", "44100", "-ac", "2",
+                str(seg_wav),
+            ],
+            check=True,
+        )
+        audio_wavs.append(seg_wav)
+
+    v_list = TEMP_DIR / "videos.txt"
+    v_list.write_text("\n".join(f"file '{p.resolve()}'" for p in video_clips), encoding="utf-8")
+    raw_video = TEMP_DIR / "raw_concat.mp4"
+    subprocess.run(
+        ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(v_list), "-c", "copy", str(raw_video)],
+        check=True,
+    )
+
+    a_list = TEMP_DIR / "audios.txt"
+    a_list.write_text("\n".join(f"file '{p.resolve()}'" for p in audio_wavs), encoding="utf-8")
+    full_voice = TEMP_DIR / "voice_full.wav"
+    subprocess.run(
+        ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(a_list), "-c", "copy", str(full_voice)],
+        check=True,
+    )
+
+    music_files = sorted(MUSIC_DIR.glob("*.mp3"))
+    rel_ass = ass_path.relative_to(BASE_DIR).as_posix()
+    rel_fonts = FONTS_DIR.relative_to(BASE_DIR).as_posix()
+    ass_filter = f"ass={rel_ass}:fontsdir={rel_fonts}"
+
+    if music_files:
+        subprocess.run(
+            [
+                "ffmpeg", "-y",
+                "-i", str(raw_video),
+                "-i", str(full_voice),
+                "-stream_loop", "-1", "-i", str(music_files[0]),
+                "-filter_complex",
+                f"[0:v]{ass_filter}[v];[1:a]volume=1.0[va];[2:a]volume=0.08[ma];"
+                f"[va][ma]amix=inputs=2:duration=first:dropout_transition=2[a]",
+                "-map", "[v]", "-map", "[a]",
+                "-c:v", "libx264", "-preset", "fast", "-crf", "20",
+                "-c:a", "aac", "-b:a", "192k", "-shortest",
+                str(out_mp4),
+            ],
+            cwd=str(BASE_DIR),
+            check=True,
+        )
+    else:
+        subprocess.run(
+            [
+                "ffmpeg", "-y",
+                "-i", str(raw_video),
+                "-i", str(full_voice),
+                "-vf", ass_filter,
+                "-c:v", "libx264", "-preset", "fast", "-crf", "20",
+                "-c:a", "aac", "-b:a", "192k", "-shortest",
+                str(out_mp4),
+            ],
+            cwd=str(BASE_DIR),
+            check=True,
+        )
+
+
+def wait_for_public_url(url: str, retries: int = 10, delay_sec: int = 3) -> None:
+    for attempt in range(1, retries + 1):
+        try:
+            r = requests.head(url, allow_redirects=True, timeout=15)
+            if r.status_code == 200:
+                print(f"[GITHUB RAW] URL vidéo accessible (200 OK) : {url}")
+                return
+            print(f"[GITHUB RAW] Tentative {attempt}/{retries} -> HTTP {r.status_code}")
+        except Exception as exc:
+            print(f"[GITHUB RAW] Tentative {attempt}/{retries} -> {exc}")
+        time.sleep(delay_sec)
+    raise RuntimeError(
+        f"L'URL publique {url} reste inaccessible. Vérifie que le dépôt GitHub est bien en mode Public."
+    )
+
+
+def publish_via_buffer(video_url: str, cover_url: str, caption: str) -> None:
+    wait_for_public_url(video_url)
+
+    webhook_url = os.getenv("BUFFER_WEBHOOK_URL", "").strip()
+    token = os.getenv("BUFFER_ACCESS_TOKEN", "").strip()
+    channel_id = os.getenv("BUFFER_CHANNEL_ID", "").strip()
+    api_mode = os.getenv("BUFFER_API_MODE", "graphql").strip().lower()
+    post_mode = os.getenv("BUFFER_POST_MODE", "shareNow").strip()
+
+    if webhook_url:
+        resp = requests.post(
+            webhook_url,
+            json={
+                "channel_id": channel_id,
+                "caption": caption[:2150],
+                "video_url": video_url,
+                "cover_url": cover_url,
+            },
+            timeout=45,
+        )
+        resp.raise_for_status()
+        print("[BUFFER WEBHOOK] Vidéo transmise avec succès.")
+        return
+
+    if not token or not channel_id:
+        raise RuntimeError(
+            "BUFFER_ACCESS_TOKEN ou BUFFER_CHANNEL_ID manquant dans les Secrets GitHub."
+        )
+
+    if api_mode == "rest_v1":
+        resp = requests.post(
+            "https://api.bufferapp.com/1/updates/create.json",
+            data={
+                "access_token": token,
+                "profile_ids[]": channel_id,
+                "text": caption[:2150],
+                "media[video]": video_url,
+                "media[thumbnail]": cover_url,
+                "now": "true" if post_mode == "shareNow" else "false",
+            },
+            timeout=60,
+        )
+        if resp.status_code >= 400:
+            raise RuntimeError(f"[BUFFER REST] Erreur {resp.status_code}: {resp.text}")
+        print("[BUFFER REST] Publication programmée avec succès.")
+        return
+
+    graphql_url = os.getenv("BUFFER_API_URL", "https://api.buffer.com").strip()
+    mutation = """
+    mutation CreatePost($input: CreatePostInput!) {
+      createPost(input: $input) {
+        __typename
+        ... on PostActionSuccess {
+          post {
+            id
+            status
+          }
+        }
+        ... on MutationError {
+          message
+        }
+      }
+    }
+    """
+    variables = {
+        "input": {
+            "channelId": channel_id,
+            "text": caption[:2150],
+            "schedulingType": "automatic",
+            "mode": post_mode,
+            "assets": {
+                "videos": [
+                    {
+                        "url": video_url,
+                        "thumbnailUrl": cover_url,
+                    }
+                ]
+            },
+        }
+    }
+    resp = requests.post(
+        graphql_url,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        },
+        json={"query": mutation, "variables": variables},
+        timeout=60,
+    )
+    if resp.status_code >= 400:
+        raise RuntimeError(f"[BUFFER GRAPHQL] HTTP {resp.status_code}: {resp.text}")
+
+    payload = resp.json()
+    if payload.get("errors"):
+        raise RuntimeError(f"[BUFFER GRAPHQL] Erreur schéma : {payload['errors']}")
+
+    result = (payload.get("data") or {}).get("createPost") or {}
+    if result.get("__typename") == "MutationError":
+        raise RuntimeError(f"[BUFFER GRAPHQL] Refus Buffer : {result.get('message')}")
+
+    print(f"[BUFFER GRAPHQL] Vidéo envoyée sur Buffer : {result}")
+
+
+async def step_generate() -> None:
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    TEMP_DIR.mkdir(parents=True, exist_ok=True)
+    FONTS_DIR.mkdir(parents=True, exist_ok=True)
+    cleanup_old_transit_videos(max_age_hours=48)
+
+    history = load_history()
+    candidates = fetch_fresh_news(history)
+    chosen, plan = select_and_script_news(candidates)
+
+    segments = plan["segments"]
+    raw_voice_total = 0.0
+
+    for i, seg in enumerate(segments):
+        bg_dest = TEMP_DIR / f"bg_{i:02d}.jpg"
+        generate_bg_image(
+            seg.get("bg_prompt", "3D news studio"),
+            seg.get("bg_query", "news"),
+            plan.get("theme_color", "red_fire"),
+            bg_dest,
+        )
+        seg["bg_path"] = bg_dest
+
+        mp3_dest = TEMP_DIR / f"voice_{i:02d}.mp3"
+        word_timings = await synthesize_segment_tts(seg["text"], mp3_dest)
+        audio_dur = probe_duration(mp3_dest)
+        seg["mp3_path"] = mp3_dest
+        seg["word_timings"] = word_timings
+        seg["audio_dur"] = audio_dur
+        raw_voice_total += audio_dur
+
+    target_min_sec = 61.5
+    extra_needed = max(0.0, target_min_sec - raw_voice_total)
+    pad_each = max(0.22, min(0.85, extra_needed / max(1, len(segments))))
+
+    ass_chunks = []
+    cursor = COVER_INTRO_SEC
+
+    for seg in segments:
+        seg["final_dur"] = seg["audio_dur"] + pad_each
+        wt = seg["word_timings"]
+        if not wt:
+            raw_words = seg["text"].split()
+            step = seg["audio_dur"] / max(1, len(raw_words))
+            wt = [{"word": w, "start": k * step, "end": (k + 1) * step} for k, w in enumerate(raw_words)]
+
+        group_size = 3
+        for g_idx in range(0, len(wt), group_size):
+            grp = wt[g_idx:g_idx + group_size]
+            ass_chunks.append({
+                "words": [x["word"] for x in grp],
+                "start": cursor + grp[0]["start"],
+                "end": cursor + grp[-1]["end"] + 0.08,
+                "highlight": seg.get("highlight_word", ""),
+                "emoji": seg.get("emoji", ""),
+                "show_emoji": g_idx == 0,
+            })
+        cursor += seg["final_dur"]
+
+    cover_out = OUTPUT_DIR / "cover.png"
+    build_cover(
+        segments[0]["bg_path"],
+        plan.get("cover_title", "FLASH ACTU"),
+        plan.get("theme_color", "red_fire"),
+        plan.get("cover_pose", "choque"),
+        cover_out,
+    )
+
+    ass_path = OUTPUT_DIR / "subtitles.ass"
+    write_ass_subtitles(ass_chunks, ass_path)
+
+    final_video = OUTPUT_DIR / "final_poulpy.mp4"
+    render_video(plan, ass_path, final_video)
+
+    caption_text = plan.get("caption_seo", chosen["title"])
+    (OUTPUT_DIR / "caption.txt").write_text(caption_text, encoding="utf-8")
+
+    ts = int(time.time())
+    video_filename = f"poulpy_{ts}.mp4"
+    cover_filename = f"cover_{ts}.png"
+    VIDEOS_IA_DIR.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(final_video, VIDEOS_IA_DIR / video_filename)
+    shutil.copy2(cover_out, VIDEOS_IA_DIR / cover_filename)
+
+    PENDING_POST_PATH.write_text(
+        json.dumps(
+            {
+                "timestamp": ts,
+                "video_filename": video_filename,
+                "cover_filename": cover_filename,
+                "caption": caption_text,
+                "history_entry": {
+                    "timestamp": ts,
+                    "title": chosen["title"],
+                    "url": chosen["url"],
+                    "topic_slug": chosen["topic_slug"],
+                },
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    print(f"[OK] Vidéo prête ({probe_duration(final_video):.1f}s) -> videos_ia/{video_filename}")
+
+
+def step_publish() -> None:
+    if not PENDING_POST_PATH.exists():
+        raise RuntimeError("Aucun fichier output/pending_post.json trouvé à publier.")
+
+    meta = json.loads(PENDING_POST_PATH.read_text(encoding="utf-8"))
+    repo = os.getenv("GITHUB_REPOSITORY", "").strip()
+    branch = os.getenv("GITHUB_REF_NAME", "main").strip()
+    if not repo:
+        raise RuntimeError("Variable GITHUB_REPOSITORY absente.")
+
+    base_raw = f"https://raw.githubusercontent.com/{repo}/{branch}/videos_ia"
+    video_url = f"{base_raw}/{meta['video_filename']}"
+    cover_url = f"{base_raw}/{meta['cover_filename']}"
+
+    publish_via_buffer(video_url, cover_url, meta["caption"])
+
+    history = load_history()
+    save_history(history, meta["history_entry"])
+    print("[OK] Publication Buffer validée et historique anti-doublon mis à jour.")
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Agent TikTok Poulpy t'explique -> Buffer")
+    parser.add_argument(
+        "--step",
+        choices=["generate", "publish"],
+        default="generate",
+        help="'generate' fabrique la vidéo ; 'publish' envoie l'URL GitHub à Buffer.",
+    )
+    return parser.parse_args()
+
+
+if __name__ == "__main__":
+    args = parse_args()
+    if args.step == "generate":
+        asyncio.run(step_generate())
+    elif args.step == "publish":
+        step_publish()
