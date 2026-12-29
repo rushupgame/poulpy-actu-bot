@@ -21,10 +21,6 @@ from groq import Groq
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 BASE_DIR = Path(__file__).resolve().parent
-ASSETS_DIR = BASE_DIR / "assets"
-POULPY_DIR = ASSETS_DIR / "poulpy"
-FONTS_DIR = ASSETS_DIR / "fonts"
-MUSIC_DIR = ASSETS_DIR / "music"
 VIDEOS_IA_DIR = BASE_DIR / "videos_ia"
 HISTORY_PATH = BASE_DIR / "data" / "history.json"
 OUTPUT_DIR = BASE_DIR / "output"
@@ -51,6 +47,20 @@ THEME_PALETTES = {
     "neon_purple": ((145, 40, 220), (45, 10, 85)),
     "steel_blue": ((25, 115, 210), (10, 35, 80)),
 }
+
+
+def get_asset_subdir(subdir_name: str, patterns: tuple[str, ...]) -> Path:
+    """Cherche dans assets/<nom> ET asset/<nom> pour tolérer les deux orthographes."""
+    candidates = [BASE_DIR / "assets" / subdir_name, BASE_DIR / "asset" / subdir_name]
+    for folder in candidates:
+        if folder.exists():
+            for pat in patterns:
+                if any(folder.glob(pat)):
+                    return folder
+    for folder in candidates:
+        if folder.exists():
+            return folder
+    return candidates[0]
 
 
 def load_history() -> list:
@@ -176,7 +186,6 @@ def get_ranked_groq_models(client: Groq) -> list[str]:
     if forced and forced in chat_models:
         ranked.append(forced)
 
-    # Priorité aux grands modèles généralistes avant les petits modèles 8B
     for pattern in preferred_patterns:
         for m in chat_models:
             if pattern in m.lower() and "8b" not in m.lower() and m not in ranked:
@@ -217,7 +226,6 @@ def ask_groq_json(
 ) -> dict:
     last_error = None
     for model_id in candidate_models:
-        # Essai 1 : mode JSON natif Groq
         try:
             resp = client.chat.completions.create(
                 model=model_id,
@@ -232,7 +240,6 @@ def ask_groq_json(
         except Exception as exc:
             last_error = exc
             err_msg = str(exc).lower()
-            # Si le modèle existe mais n'accepte pas response_format="json_object", on réessaie en texte brut
             if "response_format" in err_msg or "json_validate_failed" in err_msg or "400" in err_msg:
                 try:
                     resp = client.chat.completions.create(
@@ -324,7 +331,6 @@ Format JSON attendu :
     {
       "text": "Les tickets papier bientôt finis en caisse ? Poulpy t'explique !",
       "pose": "choque",
-      "emoji": "🧾",
       "highlight_word": "finis",
       "bg_prompt": "3D stylized modern supermarket checkout counter, dramatic warm lighting, shallow depth of field, no text, no characters",
       "bg_query": "supermarket checkout"
@@ -421,9 +427,12 @@ def generate_bg_image(prompt: str, bg_query: str, theme_color: str, dest: Path) 
 
 
 def resolve_font(size: int) -> ImageFont.FreeTypeFont:
+    fonts_dir = get_asset_subdir("fonts", ("*.ttf", "*.otf"))
     candidates = [
-        FONTS_DIR / "Montserrat-ExtraBold.ttf",
-        FONTS_DIR / "Montserrat-Black.ttf",
+        fonts_dir / "Montserrat-ExtraBold.ttf",
+        fonts_dir / "Montserrat-Black.ttf",
+        BASE_DIR / "assets" / "fonts" / "Montserrat-ExtraBold.ttf",
+        BASE_DIR / "asset" / "fonts" / "Montserrat-ExtraBold.ttf",
         Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
     ]
     for path in candidates:
@@ -438,67 +447,72 @@ def remove_outer_white_bg(src_path: Path) -> Path:
         return cached
 
     img = Image.open(src_path).convert("RGBA")
-    img.thumbnail((960, 960), Image.Resampling.LANCZOS)
+    img.thumbnail((920, 920), Image.Resampling.LANCZOS)
     w, h = img.size
     px = img.load()
 
     corners = [px[0, 0], px[w - 1, 0], px[0, h - 1], px[w - 1, h - 1]]
-    if sum(c[3] for c in corners) / 4 < 128:
-        bbox = img.getbbox()
-        if bbox:
-            img = img.crop(bbox)
-        img.save(cached, "PNG")
-        return cached
+    already_transparent = sum(c[3] for c in corners) / 4 < 128
 
-    white_corners = sum(1 for c in corners if c[0] > 232 and c[1] > 232 and c[2] > 232)
-    if white_corners >= 2:
-        visited = bytearray(w * h)
-        queue = deque()
+    if not already_transparent:
+        white_corners = sum(1 for c in corners if c[0] >= 240 and c[1] >= 240 and c[2] >= 240)
+        if white_corners >= 2:
+            visited = bytearray(w * h)
+            queue = deque()
 
-        def is_bg_white(r: int, g: int, b: int) -> bool:
-            return r > 230 and g > 230 and b > 230 and (max(r, g, b) - min(r, g, b)) < 22
+            def is_bg_white(r: int, g: int, b: int) -> bool:
+                return r >= 244 and g >= 244 and b >= 244 and (max(r, g, b) - min(r, g, b)) <= 10
 
-        for x in range(w):
-            for y in (0, h - 1):
-                r, g, b, _ = px[x, y]
-                if is_bg_white(r, g, b):
-                    idx = y * w + x
-                    visited[idx] = 1
-                    queue.append((x, y))
-        for y in range(h):
-            for x in (0, w - 1):
-                idx = y * w + x
-                if not visited[idx]:
+            for x in range(w):
+                for y in (0, h - 1):
                     r, g, b, _ = px[x, y]
                     if is_bg_white(r, g, b):
+                        idx = y * w + x
                         visited[idx] = 1
                         queue.append((x, y))
-
-        while queue:
-            cx, cy = queue.popleft()
-            px[cx, cy] = (0, 0, 0, 0)
-            for nx, ny in ((cx - 1, cy), (cx + 1, cy), (cx, cy - 1), (cx, cy + 1)):
-                if 0 <= nx < w and 0 <= ny < h:
-                    nidx = ny * w + nx
-                    if not visited[nidx]:
-                        r, g, b, a = px[nx, ny]
+            for y in range(h):
+                for x in (0, w - 1):
+                    idx = y * w + x
+                    if not visited[idx]:
+                        r, g, b, _ = px[x, y]
                         if is_bg_white(r, g, b):
-                            visited[nidx] = 1
-                            queue.append((nx, ny))
-                        elif a > 0 and r > 212 and g > 212 and b > 212:
-                            px[nx, ny] = (r, g, b, 120)
+                            visited[idx] = 1
+                            queue.append((x, y))
+
+            while queue:
+                cx, cy = queue.popleft()
+                px[cx, cy] = (0, 0, 0, 0)
+                for nx, ny in ((cx - 1, cy), (cx + 1, cy), (cx, cy - 1), (cx, cy + 1)):
+                    if 0 <= nx < w and 0 <= ny < h:
+                        nidx = ny * w + nx
+                        if not visited[nidx]:
+                            r, g, b, a = px[nx, ny]
+                            if is_bg_white(r, g, b):
+                                visited[nidx] = 1
+                                queue.append((nx, ny))
+                            elif a > 0 and r >= 232 and g >= 232 and b >= 232 and (max(r, g, b) - min(r, g, b)) <= 14:
+                                soft_a = max(0, min(a, int((250 - min(r, g, b)) * 12)))
+                                px[nx, ny] = (r, g, b, soft_a)
 
     bbox = img.getbbox()
     if bbox:
         img = img.crop(bbox)
-    img.save(cached, "PNG")
+
+    # Canevas uniforme 920x920 pour que toutes les poses gardent la même échelle
+    img.thumbnail((880, 880), Image.Resampling.LANCZOS)
+    canvas = Image.new("RGBA", (920, 920), (0, 0, 0, 0))
+    cx = (920 - img.width) // 2
+    cy = 920 - img.height - 12
+    canvas.alpha_composite(img, (cx, max(0, cy)))
+    canvas.save(cached, "PNG")
     return cached
 
 
 def resolve_poulpy_png(pose: str) -> Path:
-    POULPY_DIR.mkdir(parents=True, exist_ok=True)
+    poulpy_dir = get_asset_subdir("poulpy", ("*.png", "*.jpg", "*.jpeg", "*.webp"))
+    poulpy_dir.mkdir(parents=True, exist_ok=True)
     all_files = [
-        p for p in sorted(POULPY_DIR.iterdir())
+        p for p in sorted(poulpy_dir.iterdir())
         if p.is_file() and p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}
     ]
     for p in all_files:
@@ -509,9 +523,9 @@ def resolve_poulpy_png(pose: str) -> Path:
 
     fallback = TEMP_DIR / "placeholder_poulpy.png"
     if not fallback.exists():
-        img = Image.new("RGBA", (900, 900), (0, 0, 0, 0))
+        img = Image.new("RGBA", (920, 920), (0, 0, 0, 0))
         d = ImageDraw.Draw(img)
-        d.ellipse((100, 100, 800, 800), fill=(245, 130, 165, 255), outline=(40, 20, 30, 255), width=12)
+        d.ellipse((110, 110, 810, 810), fill=(245, 130, 165, 255), outline=(40, 20, 30, 255), width=12)
         img.save(fallback, "PNG")
     return fallback
 
@@ -531,9 +545,8 @@ def build_cover(bg_path: Path, cover_title: str, theme_color: str, cover_pose: s
     base = Image.alpha_composite(base, vignette)
 
     poulpy = Image.open(resolve_poulpy_png(cover_pose)).convert("RGBA")
-    poulpy.thumbnail((920, 920), Image.Resampling.LANCZOS)
     px = (1080 - poulpy.width) // 2
-    py = 330
+    py = 310
     base.alpha_composite(poulpy, (px, py))
 
     draw = ImageDraw.Draw(base)
@@ -546,7 +559,7 @@ def build_cover(bg_path: Path, cover_title: str, theme_color: str, cover_pose: s
     else:
         lines = [title]
 
-    font = resolve_font(108 if max(len(l) for l in lines) <= 12 else 88)
+    font = resolve_font(104 if max(len(l) for l in lines) <= 12 else 84)
     y_text = 1380 if len(lines) == 2 else 1440
     for line in lines:
         bbox = draw.textbbox((0, 0), line, font=font, stroke_width=10)
@@ -554,13 +567,15 @@ def build_cover(bg_path: Path, cover_title: str, theme_color: str, cover_pose: s
         tx = (1080 - tw) // 2
         draw.text((tx, y_text + 8), line, font=font, fill=(0, 0, 0, 180), stroke_width=10, stroke_fill=(0, 0, 0, 180))
         draw.text((tx, y_text), line, font=font, fill=(255, 255, 255, 255), stroke_width=9, stroke_fill=(15, 15, 15, 255))
-        y_text += 120
+        y_text += 118
 
     base.convert("RGB").save(out_path, "PNG")
 
 
 async def synthesize_segment_tts(text: str, mp3_path: Path) -> list[dict]:
-    kwargs = {"text": text, "voice": VOICE_NAME, "rate": VOICE_RATE, "pitch": VOICE_PITCH}
+    # Prononciation française naturelle "Poulpi" à l'oral tout en gardant "Poulpy" à l'écrit
+    spoken_input = re.sub(r"\bpoulpy\b", "Poulpi", text, flags=re.IGNORECASE)
+    kwargs = {"text": spoken_input, "voice": VOICE_NAME, "rate": VOICE_RATE, "pitch": VOICE_PITCH}
     if "boundary" in inspect.signature(edge_tts.Communicate.__init__).parameters:
         kwargs["boundary"] = "WordBoundary"
 
@@ -577,7 +592,10 @@ async def synthesize_segment_tts(text: str, mp3_path: Path) -> list[dict]:
                 elif ctype == "WordBoundary":
                     start_s = chunk["offset"] / 10_000_000.0
                     dur_s = max(0.08, chunk["duration"] / 10_000_000.0)
-                    words.append({"word": chunk["text"], "start": start_s, "end": start_s + dur_s})
+                    w_txt = chunk["text"]
+                    if w_txt.lower() == "poulpi":
+                        w_txt = "Poulpy"
+                    words.append({"word": w_txt, "start": start_s, "end": start_s + dur_s})
 
             if audio_bytes:
                 mp3_path.write_bytes(bytes(audio_bytes))
@@ -625,11 +643,11 @@ def write_ass_subtitles(all_chunks: list[dict], ass_path: Path) -> None:
 ScriptType: v4.00+
 PlayResX: 1080
 PlayResY: 1920
-WrapStyle: 2
+WrapStyle: 0
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Poulpy,Montserrat,78,&H00FFFFFF,&H000000FF,&H00101010,&H80000000,-1,0,0,0,100,100,1,0,1,8,3,2,70,70,490,1
+Style: Poulpy,Montserrat,66,&H00FFFFFF,&H000000FF,&H00101010,&H80000000,-1,0,0,0,100,100,1,0,1,8,3,2,90,120,470,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -650,9 +668,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             else:
                 rendered_words.append(up_w)
 
-        prefix_emoji = f"{ch['emoji']}\\N" if ch.get("show_emoji") and ch.get("emoji") else ""
         pop_anim = "{\\fscx108\\fscy108\\t(0,90,\\fscx100\\fscy100)}"
-        text_payload = f"{pop_anim}{prefix_emoji}{' '.join(rendered_words)}"
+        text_payload = f"{pop_anim}{' '.join(rendered_words)}"
         lines.append(f"Dialogue: 0,{start_str},{end_str},Poulpy,,0,0,0,,{text_payload}")
 
     ass_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -695,8 +712,8 @@ def render_video(plan: dict, ass_path: Path, out_mp4: Path) -> None:
             f"[0:v]scale=1200:2134,"
             f"zoompan=z='min(zoom+0.0007,1.08)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
             f"d={frames}:s=1080x1920:fps=30[bg];"
-            f"[1:v]format=rgba,scale=760:-1[p];"
-            f"[bg][p]overlay=(W-w)/2:350+14*sin(2*PI*t/2.4):shortest=1,format=yuv420p[v]"
+            f"[1:v]format=rgba,scale=780:780[p];"
+            f"[bg][p]overlay=(W-w)/2:330+14*sin(2*PI*t/2.4):shortest=1,format=yuv420p[v]"
         )
         subprocess.run(
             [
@@ -740,9 +757,14 @@ def render_video(plan: dict, ass_path: Path, out_mp4: Path) -> None:
         check=True,
     )
 
-    music_files = sorted(MUSIC_DIR.glob("*.mp3"))
+    music_dir = get_asset_subdir("music", ("*.mp3", "*.wav", "*.m4a"))
+    music_files = sorted(
+        p for p in music_dir.glob("*") if p.suffix.lower() in {".mp3", ".wav", ".m4a"}
+    ) if music_dir.exists() else []
+
+    fonts_dir = get_asset_subdir("fonts", ("*.ttf", "*.otf"))
     rel_ass = ass_path.relative_to(BASE_DIR).as_posix()
-    rel_fonts = FONTS_DIR.relative_to(BASE_DIR).as_posix()
+    rel_fonts = fonts_dir.relative_to(BASE_DIR).as_posix()
     ass_filter = f"ass={rel_ass}:fontsdir={rel_fonts}"
 
     if music_files:
@@ -901,8 +923,14 @@ def publish_via_buffer(video_url: str, cover_url: str, caption: str) -> None:
 async def step_generate() -> None:
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     TEMP_DIR.mkdir(parents=True, exist_ok=True)
-    FONTS_DIR.mkdir(parents=True, exist_ok=True)
     cleanup_old_transit_videos(max_age_hours=48)
+
+    poulpy_dir = get_asset_subdir("poulpy", ("*.png", "*.jpg", "*.jpeg", "*.webp"))
+    found_imgs = [
+        p.name for p in sorted(poulpy_dir.iterdir())
+        if p.is_file() and p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}
+    ] if poulpy_dir.exists() else []
+    print(f"[POULPY] Dossier détecté : {poulpy_dir} -> {found_imgs}")
 
     history = load_history()
     candidates = fetch_fresh_news(history)
@@ -948,16 +976,28 @@ async def step_generate() -> None:
             step = seg["audio_dur"] / max(1, len(raw_words))
             wt = [{"word": w, "start": k * step, "end": (k + 1) * step} for k, w in enumerate(raw_words)]
 
-        group_size = 3
-        for g_idx in range(0, len(wt), group_size):
-            grp = wt[g_idx:g_idx + group_size]
+        # Découpage court (max 3 mots ou ~18 caractères) pour éviter tout débordement horizontal
+        grouped = []
+        cur_grp = []
+        cur_len = 0
+        for item in wt:
+            w_len = len(item["word"])
+            if cur_grp and (len(cur_grp) >= 3 or cur_len + 1 + w_len > 18):
+                grouped.append(cur_grp)
+                cur_grp = [item]
+                cur_len = w_len
+            else:
+                cur_grp.append(item)
+                cur_len += (1 + w_len) if cur_len else w_len
+        if cur_grp:
+            grouped.append(cur_grp)
+
+        for grp in grouped:
             ass_chunks.append({
                 "words": [x["word"] for x in grp],
                 "start": cursor + grp[0]["start"],
                 "end": cursor + grp[-1]["end"] + 0.08,
                 "highlight": seg.get("highlight_word", ""),
-                "emoji": seg.get("emoji", ""),
-                "show_emoji": g_idx == 0,
             })
         cursor += seg["final_dur"]
 
