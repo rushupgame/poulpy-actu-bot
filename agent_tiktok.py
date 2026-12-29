@@ -2,6 +2,7 @@ import argparse
 import asyncio
 import base64
 import calendar
+from collections import deque
 import inspect
 import io
 import json
@@ -33,7 +34,6 @@ PENDING_POST_PATH = OUTPUT_DIR / "pending_post.json"
 VOICE_NAME = os.getenv("POULPY_VOICE", "fr-FR-RemyMultilingualNeural")
 VOICE_RATE = os.getenv("POULPY_VOICE_RATE", "+8%")
 VOICE_PITCH = os.getenv("POULPY_VOICE_PITCH", "+10Hz")
-GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
 
 COVER_INTRO_SEC = 0.12  # 4 frames à 30 fps au début pour fixer la miniature TikTok
 
@@ -132,35 +132,155 @@ def fetch_fresh_news(history: list) -> list:
     return fresh[:18]
 
 
+def get_ranked_groq_models(client: Groq) -> list[str]:
+    models_resp = client.models.list()
+    available = [m.id for m in getattr(models_resp, "data", []) if getattr(m, "id", None)]
+    print(f"[GROQ] Modèles détectés sur le compte : {available}")
+
+    excluded_keywords = (
+        "whisper",
+        "guard",
+        "safeguard",
+        "tts",
+        "playai",
+        "orpheus",
+        "embed",
+        "compound",
+        "allam",
+    )
+    chat_models = [
+        m for m in available
+        if not any(k in m.lower() for k in excluded_keywords)
+    ]
+    if not chat_models:
+        raise RuntimeError(
+            f"Aucun modèle de génération de texte disponible sur cette clé Groq. Liste reçue : {available}"
+        )
+
+    preferred_patterns = [
+        "llama-4",
+        "llama-3.3",
+        "qwen",
+        "gpt-oss-120b",
+        "gpt-oss",
+        "kimi",
+        "moonshot",
+        "deepseek",
+        "llama",
+        "gemma",
+        "mixtral",
+    ]
+
+    ranked = []
+    forced = os.getenv("GROQ_MODEL", "").strip()
+    if forced and forced in chat_models:
+        ranked.append(forced)
+
+    # Priorité aux grands modèles généralistes avant les petits modèles 8B
+    for pattern in preferred_patterns:
+        for m in chat_models:
+            if pattern in m.lower() and "8b" not in m.lower() and m not in ranked:
+                ranked.append(m)
+
+    for pattern in preferred_patterns:
+        for m in chat_models:
+            if pattern in m.lower() and m not in ranked:
+                ranked.append(m)
+
+    for m in chat_models:
+        if m not in ranked:
+            ranked.append(m)
+
+    print(f"[GROQ] Ordre d'essai des modèles : {ranked[:4]}")
+    return ranked[:4]
+
+
+def extract_json_object(raw_text: str) -> dict:
+    cleaned = re.sub(r"<think>.*?</think>", "", raw_text or "", flags=re.DOTALL).strip()
+    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+    cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+        if match:
+            return json.loads(match.group(0))
+        raise
+
+
+def ask_groq_json(
+    client: Groq,
+    candidate_models: list[str],
+    system_prompt: str,
+    user_prompt: str,
+    temperature: float = 0.4,
+) -> dict:
+    last_error = None
+    for model_id in candidate_models:
+        # Essai 1 : mode JSON natif Groq
+        try:
+            resp = client.chat.completions.create(
+                model=model_id,
+                temperature=temperature,
+                response_format={"type": "json_object"},
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+            )
+            return extract_json_object(resp.choices[0].message.content)
+        except Exception as exc:
+            last_error = exc
+            err_msg = str(exc).lower()
+            # Si le modèle existe mais n'accepte pas response_format="json_object", on réessaie en texte brut
+            if "response_format" in err_msg or "json_validate_failed" in err_msg or "400" in err_msg:
+                try:
+                    resp = client.chat.completions.create(
+                        model=model_id,
+                        temperature=temperature,
+                        messages=[
+                            {
+                                "role": "system",
+                                "content": system_prompt + "\n\nRéponds UNIQUEMENT avec un objet JSON valide, sans texte autour.",
+                            },
+                            {"role": "user", "content": user_prompt},
+                        ],
+                    )
+                    return extract_json_object(resp.choices[0].message.content)
+                except Exception as exc2:
+                    last_error = exc2
+                    print(f"[GROQ] Échec second essai sur {model_id} : {exc2}")
+            else:
+                print(f"[GROQ] Modèle {model_id} indisponible ({exc}), passage au suivant...")
+
+    raise RuntimeError(f"Tous les modèles Groq testés ont échoué. Dernière erreur : {last_error}")
+
+
 def select_and_script_news(candidates: list) -> tuple[dict, dict]:
     client = Groq(api_key=os.environ["GROQ_API_KEY"])
+    candidate_models = get_ranked_groq_models(client)
 
     numbered = "\n".join(
         f"{idx}. [{c['source']}] {c['title']} — {c['summary']}"
         for idx, c in enumerate(candidates)
     )
-    pick_resp = client.chat.completions.create(
-        model=GROQ_MODEL,
+    pick_data = ask_groq_json(
+        client=client,
+        candidate_models=candidate_models,
         temperature=0.3,
-        response_format={"type": "json_object"},
-        messages=[
-            {
-                "role": "system",
-                "content": (
-                    "Tu es le rédacteur en chef du compte TikTok 'Poulpy t'explique' (10k+ abonnés). "
-                    "Choisis l'actualité la plus intéressante à vulgariser en 60 secondes "
-                    "(vie quotidienne, tech, argent, météo, sport, société, science, insolite). "
-                    "Écarte les faits divers sanglants, attentats ou drames violents. "
-                    "Réponds en JSON : {\"selected_index\": int, \"topic_slug\": \"2-3 mots clés minuscules\"}."
-                ),
-            },
-            {"role": "user", "content": f"Voici les actus fraîches :\n{numbered}"},
-        ],
+        system_prompt=(
+            "Tu es le rédacteur en chef du compte TikTok 'Poulpy t'explique' (10k+ abonnés). "
+            "Choisis l'actualité la plus intéressante à vulgariser en 60 secondes "
+            "(vie quotidienne, tech, argent, météo, sport, société, science, insolite). "
+            "Écarte les faits divers sanglants, attentats ou drames violents. "
+            "Réponds en JSON : {\"selected_index\": 0, \"topic_slug\": \"2-3 mots clés minuscules\"}."
+        ),
+        user_prompt=f"Voici les actus fraîches :\n{numbered}",
     )
-    pick_data = json.loads(pick_resp.choices[0].message.content)
+
     idx = max(0, min(len(candidates) - 1, int(pick_data.get("selected_index", 0))))
     chosen = candidates[idx]
-    chosen["topic_slug"] = pick_data.get("topic_slug", chosen["title"][:30].lower())
+    chosen["topic_slug"] = str(pick_data.get("topic_slug", chosen["title"][:30])).lower()
     print(f"[ACTU RETENUE] {chosen['title']} ({chosen['source']})")
 
     article_text = ""
@@ -212,16 +332,13 @@ Format JSON attendu :
   ]
 }
 """
-    script_resp = client.chat.completions.create(
-        model=GROQ_MODEL,
+    plan = ask_groq_json(
+        client=client,
+        candidate_models=candidate_models,
         temperature=0.5,
-        response_format={"type": "json_object"},
-        messages=[
-            {"role": "system", "content": script_prompt},
-            {"role": "user", "content": source_context},
-        ],
+        system_prompt=script_prompt,
+        user_prompt=source_context,
     )
-    plan = json.loads(script_resp.choices[0].message.content)
     return chosen, plan
 
 
@@ -229,7 +346,6 @@ def generate_bg_image(prompt: str, bg_query: str, theme_color: str, dest: Path) 
     cf_account = os.getenv("CF_ACCOUNT_ID", "").strip()
     cf_token = os.getenv("CF_API_TOKEN", "").strip()
 
-    # 1. Génération principale via Cloudflare Workers AI (Flux-1-Schnell)
     if cf_account and cf_token:
         cf_url = (
             f"https://api.cloudflare.com/client/v4/accounts/{cf_account}"
@@ -265,7 +381,6 @@ def generate_bg_image(prompt: str, bg_query: str, theme_color: str, dest: Path) 
         except Exception as exc:
             print(f"[CLOUDFLARE AI] Indisponible, passage au secours ({exc})")
 
-    # 2. Secours photo gratuit via Pixabay (optionnel)
     pixabay_key = os.getenv("PIXABAY_API_KEY", "").strip()
     if pixabay_key:
         try:
@@ -294,7 +409,6 @@ def generate_bg_image(prompt: str, bg_query: str, theme_color: str, dest: Path) 
         except Exception as exc:
             print(f"[PIXABAY] Fallback dégradé ({exc})")
 
-    # 3. Secours local par dégradé thématique
     top_c, bot_c = THEME_PALETTES.get(theme_color, THEME_PALETTES["red_fire"])
     grad = Image.new("RGB", (1080, 1920))
     draw = ImageDraw.Draw(grad)
@@ -318,13 +432,81 @@ def resolve_font(size: int) -> ImageFont.FreeTypeFont:
     return ImageFont.load_default()
 
 
+def remove_outer_white_bg(src_path: Path) -> Path:
+    cached = TEMP_DIR / f"sprite_{src_path.stem}.png"
+    if cached.exists():
+        return cached
+
+    img = Image.open(src_path).convert("RGBA")
+    img.thumbnail((960, 960), Image.Resampling.LANCZOS)
+    w, h = img.size
+    px = img.load()
+
+    corners = [px[0, 0], px[w - 1, 0], px[0, h - 1], px[w - 1, h - 1]]
+    if sum(c[3] for c in corners) / 4 < 128:
+        bbox = img.getbbox()
+        if bbox:
+            img = img.crop(bbox)
+        img.save(cached, "PNG")
+        return cached
+
+    white_corners = sum(1 for c in corners if c[0] > 232 and c[1] > 232 and c[2] > 232)
+    if white_corners >= 2:
+        visited = bytearray(w * h)
+        queue = deque()
+
+        def is_bg_white(r: int, g: int, b: int) -> bool:
+            return r > 230 and g > 230 and b > 230 and (max(r, g, b) - min(r, g, b)) < 22
+
+        for x in range(w):
+            for y in (0, h - 1):
+                r, g, b, _ = px[x, y]
+                if is_bg_white(r, g, b):
+                    idx = y * w + x
+                    visited[idx] = 1
+                    queue.append((x, y))
+        for y in range(h):
+            for x in (0, w - 1):
+                idx = y * w + x
+                if not visited[idx]:
+                    r, g, b, _ = px[x, y]
+                    if is_bg_white(r, g, b):
+                        visited[idx] = 1
+                        queue.append((x, y))
+
+        while queue:
+            cx, cy = queue.popleft()
+            px[cx, cy] = (0, 0, 0, 0)
+            for nx, ny in ((cx - 1, cy), (cx + 1, cy), (cx, cy - 1), (cx, cy + 1)):
+                if 0 <= nx < w and 0 <= ny < h:
+                    nidx = ny * w + nx
+                    if not visited[nidx]:
+                        r, g, b, a = px[nx, ny]
+                        if is_bg_white(r, g, b):
+                            visited[nidx] = 1
+                            queue.append((nx, ny))
+                        elif a > 0 and r > 212 and g > 212 and b > 212:
+                            px[nx, ny] = (r, g, b, 120)
+
+    bbox = img.getbbox()
+    if bbox:
+        img = img.crop(bbox)
+    img.save(cached, "PNG")
+    return cached
+
+
 def resolve_poulpy_png(pose: str) -> Path:
-    exact = POULPY_DIR / f"{pose}.png"
-    if exact.exists():
-        return exact
-    existing = sorted(POULPY_DIR.glob("*.png"))
-    if existing:
-        return existing[0]
+    POULPY_DIR.mkdir(parents=True, exist_ok=True)
+    all_files = [
+        p for p in sorted(POULPY_DIR.iterdir())
+        if p.is_file() and p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}
+    ]
+    for p in all_files:
+        if p.stem.lower().startswith(pose.lower()):
+            return remove_outer_white_bg(p)
+    if all_files:
+        return remove_outer_white_bg(all_files[0])
+
     fallback = TEMP_DIR / "placeholder_poulpy.png"
     if not fallback.exists():
         img = Image.new("RGBA", (900, 900), (0, 0, 0, 0))
@@ -349,9 +531,9 @@ def build_cover(bg_path: Path, cover_title: str, theme_color: str, cover_pose: s
     base = Image.alpha_composite(base, vignette)
 
     poulpy = Image.open(resolve_poulpy_png(cover_pose)).convert("RGBA")
-    poulpy.thumbnail((960, 960), Image.Resampling.LANCZOS)
+    poulpy.thumbnail((920, 920), Image.Resampling.LANCZOS)
     px = (1080 - poulpy.width) // 2
-    py = 310
+    py = 330
     base.alpha_composite(poulpy, (px, py))
 
     draw = ImageDraw.Draw(base)
@@ -382,21 +564,31 @@ async def synthesize_segment_tts(text: str, mp3_path: Path) -> list[dict]:
     if "boundary" in inspect.signature(edge_tts.Communicate.__init__).parameters:
         kwargs["boundary"] = "WordBoundary"
 
-    communicate = edge_tts.Communicate(**kwargs)
-    words = []
-    audio_bytes = bytearray()
+    for attempt in range(1, 3):
+        try:
+            communicate = edge_tts.Communicate(**kwargs)
+            words = []
+            audio_bytes = bytearray()
 
-    async for chunk in communicate.stream():
-        ctype = chunk.get("type")
-        if ctype == "audio":
-            audio_bytes.extend(chunk["data"])
-        elif ctype == "WordBoundary":
-            start_s = chunk["offset"] / 10_000_000.0
-            dur_s = max(0.08, chunk["duration"] / 10_000_000.0)
-            words.append({"word": chunk["text"], "start": start_s, "end": start_s + dur_s})
+            async for chunk in communicate.stream():
+                ctype = chunk.get("type")
+                if ctype == "audio":
+                    audio_bytes.extend(chunk["data"])
+                elif ctype == "WordBoundary":
+                    start_s = chunk["offset"] / 10_000_000.0
+                    dur_s = max(0.08, chunk["duration"] / 10_000_000.0)
+                    words.append({"word": chunk["text"], "start": start_s, "end": start_s + dur_s})
 
-    mp3_path.write_bytes(bytes(audio_bytes))
-    return words
+            if audio_bytes:
+                mp3_path.write_bytes(bytes(audio_bytes))
+                return words
+        except Exception as exc:
+            if attempt == 2:
+                raise
+            print(f"[TTS] Nouvel essai audio ({exc})")
+            await asyncio.sleep(1.5)
+
+    raise RuntimeError("Échec de génération audio edge-tts.")
 
 
 def probe_duration(media_path: Path) -> float:
@@ -446,7 +638,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     for idx, ch in enumerate(all_chunks):
         start_str = format_ass_time(ch["start"])
         end_str = format_ass_time(ch["end"])
-        hi_clean = re.sub(r"\W+", "", ch["highlight"].lower())
+        hi_clean = re.sub(r"\W+", "", str(ch.get("highlight", "")).lower())
         color_tag = "\\c&H003333FF&" if idx % 2 == 0 else "\\c&H00FFE500&"
 
         rendered_words = []
@@ -716,7 +908,11 @@ async def step_generate() -> None:
     candidates = fetch_fresh_news(history)
     chosen, plan = select_and_script_news(candidates)
 
-    segments = plan["segments"]
+    segments = [s for s in plan.get("segments", []) if s.get("text")]
+    if not segments:
+        raise RuntimeError("Le plan JSON généré ne contient aucun segment valide.")
+    plan["segments"] = segments
+
     raw_voice_total = 0.0
 
     for i, seg in enumerate(segments):
