@@ -29,8 +29,8 @@ GREENSCREEN_DIR = OUTPUT_DIR / "poulpy_fond_vert"
 PENDING_POST_PATH = OUTPUT_DIR / "pending_post.json"
 
 VOICE_NAME = os.getenv("POULPY_VOICE", "fr-FR-RemyMultilingualNeural")
-VOICE_RATE = os.getenv("POULPY_VOICE_RATE", "+4%")
-VOICE_PITCH = os.getenv("POULPY_VOICE_PITCH", "+10Hz")
+VOICE_RATE = os.getenv("POULPY_VOICE_RATE", "+6%")
+VOICE_PITCH = os.getenv("POULPY_VOICE_PITCH", "+0Hz")
 
 # Durée minimale ciblée à 66.5s pour rester au-dessus de 1 min 05 s (65s)
 MIN_VIDEO_DURATION_SEC = float(os.getenv("MIN_VIDEO_DURATION_SEC", "66.5"))
@@ -90,7 +90,12 @@ def cleanup_old_transit_videos(max_age_hours: int = 48) -> None:
     for path in VIDEOS_IA_DIR.iterdir():
         if path.name.lower() in {"readme.md", ".gitkeep"}:
             continue
-        if path.is_file() and path.stat().st_mtime < cutoff:
+        if not path.is_file():
+            continue
+        # Sur GitHub Actions, git checkout remet st_mtime à l'heure actuelle : on lit le timestamp du nom
+        ts_match = re.search(r"_(\d{10,})\.", path.name)
+        file_ts = float(ts_match.group(1)) if ts_match else path.stat().st_mtime
+        if file_ts < cutoff:
             path.unlink(missing_ok=True)
             print(f"[CLEANUP] Ancien fichier supprimé : {path.name}")
 
@@ -280,8 +285,8 @@ def select_and_script_news(candidates: list) -> tuple[dict, dict]:
         temperature=0.3,
         system_prompt=(
             "Tu es le rédacteur en chef du compte TikTok 'Poulpy t'explique' (10k+ abonnés). "
-            "Choisis l'actualité la plus intéressante à vulgariser en 1 minute 10 "
-            "(vie quotidienne, tech, argent, météo, sport, société, science, insolite). "
+            "Choisis l'actualité à plus fort potentiel de rétention à vulgariser en 1 minute 10 "
+            "(vie quotidienne, tech, pouvoir d'achat, météo, sport, société, science, insolite). "
             "Écarte les faits divers sanglants, attentats ou drames violents. "
             "Réponds en JSON : {\"selected_index\": 0, \"topic_slug\": \"2-3 mots clés minuscules\"}."
         ),
@@ -305,25 +310,26 @@ def select_and_script_news(candidates: list) -> tuple[dict, dict]:
         f"Titre : {chosen['title']}\n"
         f"Source : {chosen['source']}\n"
         f"Résumé RSS : {chosen['summary']}\n"
-        f"Contenu extrait : {article_text[:4000]}"
+        f"Contenu extrait : {article_text[:4500]}"
     )
 
     script_prompt = """
-Génère en JSON strict tout le paquet de production d'une vidéo TikTok 'Poulpy t'explique' d'environ 68 à 72 secondes (ENTRE 195 ET 220 MOTS parlés au total).
+Génère en JSON strict le paquet de production d'une vidéo TikTok 'Poulpy t'explique' de 68 à 74 secondes (ENTRE 215 ET 240 MOTS parlés au total).
 Règles impératives :
 1. Utilise UNIQUEMENT les faits présents dans la source fournie (n'invente aucun chiffre absent du texte).
-2. Ton dynamique, clair, tutoiement ("tu"), vulgarisation intelligente comme un ami qui décrypte l'actu qui vient de tomber.
-3. Exactement 12 segments dans "segments" (environ 16 à 19 mots par segment, phrases complètes et fluides) :
-   - Segment 1 : question ou constat choc qui se termine par "Poulpy t'explique !"
-   - Segments 2 à 4 : ce qui vient d'être annoncé concrètement (qui, quoi, contexte immédiat).
-   - Segments 5 à 8 : pourquoi tout le monde en parle et les détails clés à comprendre.
-   - Segments 9 à 11 : ce que ça change concrètement au quotidien ou les arguments des deux camps.
-   - Segment 12 : question ouverte tranchée pour lancer le débat en commentaire.
-4. "cover_title" : 2 ou 3 mots MAXIMUM en MAJUSCULES sans émoji (ex: "PRIX DU TRAIN", "L'IA AU BAC", "ALERTE MÉTÉO").
+2. Style 100 % ORAL et naturel pour synthèse vocale : phrases punchy, tutoiement ("tu"), connecteurs parlés naturels ("En gros,", "Concrètement,", "Le truc, c'est que...", "Résultat :"), virgules de respiration bien placées. Écris "euros" et "pour cent" en toutes lettres (jamais "€" ou "%") pour une diction fluide.
+3. Exactement 14 segments dans "segments" :
+   - Segment 1 (HOOK ÉCLAIR de 8 à 12 mots MAX, moins de 3 secondes) : question ou constat choc ultra-accrocheur qui finit par "Poulpy t'explique !"
+   - Segments 2 à 5 (15 à 18 mots chacun) : ce qui vient de tomber concrètement (qui, quoi, où, quand).
+   - Segments 6 à 10 (16 à 19 mots chacun) : pourquoi ça fait réagir, les chiffres ou mécanismes clés expliqués simplement.
+   - Segments 11 à 13 (15 à 18 mots chacun) : l'impact concret pour nous au quotidien ou le match des arguments.
+   - Segment 14 (12 à 16 mots) : question tranchée pour déclencher les avis en commentaires.
+4. "cover_title" : 2 ou 3 mots COURTS MAXIMUM en MAJUSCULES sans émoji (ex: "PRIX DU TRAIN", "L'IA AU BAC", "ALERTE MÉTÉO").
 5. "theme_color" : une valeur parmi ["red_fire", "emerald_green", "neon_purple", "steel_blue"].
-6. "cover_pose" et chaque "pose" de segment : une valeur parmi ["choque", "blase", "content", "zen", "serieux", "question"]. Varie les poses d'un segment à l'autre !
-7. "bg_prompt" : description en anglais d'un décor vertical stylisé 3D cinéma lié au segment, SANS texte ni personnage poulpe ("3D stylized environment, cinematic lighting, shallow depth of field, no text, no characters...").
-8. "bg_query" : 2 mots anglais simples décrivant le thème pour recherche photo de secours (ex: "supermarket checkout", "train station").
+6. "cover_pose" et chaque "pose" de segment : une valeur parmi ["choque", "blase", "content", "zen", "serieux", "question"]. Change de pose à chaque segment !
+7. "highlight_word" : 1 mot fort présent exactement dans "text" du segment à mettre en valeur à l'écran.
+8. "bg_prompt" : description en anglais d'un décor vertical 3D cinéma stylisé lié au segment, SANS texte ni poulpe ("3D stylized environment, vibrant cinematic lighting, shallow depth of field, no text, no characters...").
+9. "bg_query" : 2 mots anglais simples pour photo de secours (ex: "train station", "supermarket checkout").
 
 Format JSON attendu :
 {
@@ -333,7 +339,7 @@ Format JSON attendu :
   "caption_seo": "Accroche SEO...\n\n📌 Ce qu'il faut retenir :\n• Point 1\n• Point 2\n• Point 3\n\nSource : ...\nTu trouves ça logique ou abusé ? 👇\n\n#poulpytexplique #actualites #decryptage #france #info",
   "segments": [
     {
-      "text": "Les tickets papier bientôt finis pour de bon à la caisse ? Bouge pas, Poulpy t'explique !",
+      "text": "Les tickets de caisse bientôt finis pour de bon ? Poulpy t'explique !",
       "pose": "choque",
       "highlight_word": "finis",
       "bg_prompt": "3D stylized modern supermarket checkout counter, dramatic warm lighting, shallow depth of field, no text, no characters",
@@ -353,8 +359,8 @@ Format JSON attendu :
     total_words = sum(len(s.get("text", "").split()) for s in plan.get("segments", []))
     print(f"[SCRIPT] Premier jet : {len(plan.get('segments', []))} segments, {total_words} mots.")
 
-    if total_words < 175 or len(plan.get("segments", [])) < 10:
-        print("[SCRIPT] Texte un peu court pour 1m05s, enrichissement automatique via Groq...")
+    if total_words < 205 or len(plan.get("segments", [])) < 12:
+        print("[SCRIPT] Texte un peu court pour un débit naturel sur >1m05s, enrichissement Groq...")
         try:
             plan = ask_groq_json(
                 client=client,
@@ -364,8 +370,8 @@ Format JSON attendu :
                 user_prompt=(
                     f"{source_context}\n\n"
                     f"ATTENTION : ton brouillon précédent ne faisait que {total_words} mots. "
-                    f"Développe chaque explication pour produire EXACTEMENT 12 segments totalisant au moins 200 mots, "
-                    f"sans inventer de faits hors source."
+                    f"Garde un Segment 1 court (8-12 mots), mais développe les segments 2 à 14 pour obtenir "
+                    f"EXACTEMENT 14 segments totalisant entre 215 et 240 mots parlés fluides, sans inventer de faits."
                 ),
             )
             new_words = sum(len(s.get("text", "").split()) for s in plan.get("segments", []))
@@ -696,14 +702,14 @@ def build_cover(bg_path: Path, cover_title: str, theme_color: str, cover_pose: s
 
     vignette = Image.new("RGBA", (1080, 1920), (0, 0, 0, 0))
     vdraw = ImageDraw.Draw(vignette)
-    for y in range(1150, 1920):
-        alpha = int(200 * ((y - 1150) / 770))
+    for y in range(1100, 1920):
+        alpha = int(220 * ((y - 1100) / 820))
         vdraw.line([(0, y), (1080, y)], fill=(*bot_c, alpha))
     base = Image.alpha_composite(base, vignette)
 
     poulpy = Image.open(resolve_poulpy_png(cover_pose)).convert("RGBA")
     px = (1080 - poulpy.width) // 2
-    py = 310
+    py = 295
     base.alpha_composite(poulpy, (px, py))
 
     draw = ImageDraw.Draw(base)
@@ -711,20 +717,34 @@ def build_cover(bg_path: Path, cover_title: str, theme_color: str, cover_pose: s
     words = title.split()
     if len(words) >= 3:
         lines = [" ".join(words[:2]), " ".join(words[2:])]
-    elif len(title) > 13 and len(words) == 2:
+    elif len(title) > 11 and len(words) == 2:
         lines = words
     else:
         lines = [title]
 
-    font = resolve_font(104 if max(len(l) for l in lines) <= 12 else 84)
-    y_text = 1380 if len(lines) == 2 else 1440
+    # Choisit la taille maximale (jusqu'à 122px) qui tient dans 940px de large
+    font_size = 122
+    font = resolve_font(font_size)
+    while font_size > 82:
+        font = resolve_font(font_size)
+        max_w = max(
+            draw.textbbox((0, 0), line, font=font, stroke_width=12)[2]
+            - draw.textbbox((0, 0), line, font=font, stroke_width=12)[0]
+            for line in lines
+        )
+        if max_w <= 940:
+            break
+        font_size -= 6
+
+    line_step = int(font_size * 1.16)
+    y_text = 1355 if len(lines) == 2 else 1425
     for line in lines:
-        bbox = draw.textbbox((0, 0), line, font=font, stroke_width=10)
+        bbox = draw.textbbox((0, 0), line, font=font, stroke_width=12)
         tw = bbox[2] - bbox[0]
         tx = (1080 - tw) // 2
-        draw.text((tx, y_text + 8), line, font=font, fill=(0, 0, 0, 180), stroke_width=10, stroke_fill=(0, 0, 0, 180))
-        draw.text((tx, y_text), line, font=font, fill=(255, 255, 255, 255), stroke_width=9, stroke_fill=(15, 15, 15, 255))
-        y_text += 118
+        draw.text((tx, y_text + 10), line, font=font, fill=(0, 0, 0, 195), stroke_width=12, stroke_fill=(0, 0, 0, 195))
+        draw.text((tx, y_text), line, font=font, fill=(255, 255, 255, 255), stroke_width=11, stroke_fill=(12, 12, 12, 255))
+        y_text += line_step
 
     base.convert("RGB").save(out_path, "PNG")
 
@@ -803,28 +823,34 @@ WrapStyle: 0
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Poulpy,Montserrat,66,&H00FFFFFF,&H000000FF,&H00101010,&H80000000,-1,0,0,0,100,100,1,0,1,8,3,2,90,120,470,1
+Style: Poulpy,Montserrat,82,&H00FFFFFF,&H000000FF,&H000D0D0D,&H96000000,-1,0,0,0,100,100,1.5,0,1,10,4,2,80,130,485,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
+    # Palette BGR TikTok : Jaune vif, Corail punchy, Cyan électrique
+    palette = ("\\c&H0000EAFF&", "\\c&H003838FF&", "\\c&H00FFE500&")
     lines = [header.strip()]
+
     for idx, ch in enumerate(all_chunks):
         start_str = format_ass_time(ch["start"])
         end_str = format_ass_time(ch["end"])
         hi_clean = re.sub(r"\W+", "", str(ch.get("highlight", "")).lower())
-        color_tag = "\\c&H003333FF&" if idx % 2 == 0 else "\\c&H00FFE500&"
+        color_tag = palette[idx % len(palette)]
 
         rendered_words = []
         for w in ch["words"]:
             clean_w = re.sub(r"\W+", "", w.lower())
             up_w = escape_ass(w.upper())
             if (hi_clean and clean_w == hi_clean) or any(c.isdigit() for c in w):
-                rendered_words.append(f"{{{color_tag}}}{up_w}{{\\c&H00FFFFFF&}}")
+                rendered_words.append(
+                    f"{{{color_tag}\\fscx107\\fscy107}}{up_w}{{\\c&H00FFFFFF&\\fscx100\\fscy100}}"
+                )
             else:
                 rendered_words.append(up_w)
 
-        pop_anim = "{\\fscx108\\fscy108\\t(0,90,\\fscx100\\fscy100)}"
+        # Rebond élastique franc à l'apparition (86% -> 106% -> 100%)
+        pop_anim = "{\\fscx86\\fscy86\\t(0,65,\\fscx106\\fscy106)\\t(65,125,\\fscx100\\fscy100)}"
         text_payload = f"{pop_anim}{' '.join(rendered_words)}"
         lines.append(f"Dialogue: 0,{start_str},{end_str},Poulpy,,0,0,0,,{text_payload}")
 
@@ -864,17 +890,33 @@ def render_video(plan: dict, ass_path: Path, out_mp4: Path) -> None:
         media_path, is_video, vid_meta = resolve_poulpy_visual(seg.get("pose", "serieux"))
         seg_clip = TEMP_DIR / f"seg_{i:02d}.mp4"
 
-        if i % 2 == 0:
-            z_expr = "min(zoom+0.0009,1.10)"
+        # 4 mouvements de caméra dynamiques alternés (punch-in, pull-back + pan, push + pan, tilt)
+        cam_mode = i % 4
+        if cam_mode == 0:
+            z_expr = "if(lte(on,1),1.03,min(zoom+0.0019,1.18))"
+            x_expr = "iw/2-(iw/zoom/2)"
+            y_expr = "ih/2-(ih/zoom/2)"
+        elif cam_mode == 1:
+            z_expr = "if(lte(on,1),1.17,max(zoom-0.0016,1.02))"
+            x_expr = f"(iw-iw/zoom)*(on/{frames})"
+            y_expr = "ih/2-(ih/zoom/2)"
+        elif cam_mode == 2:
+            z_expr = "if(lte(on,1),1.02,min(zoom+0.0016,1.16))"
+            x_expr = f"(iw-iw/zoom)*(1-on/{frames})"
+            y_expr = "ih/2-(ih/zoom/2)"
         else:
-            z_expr = "if(lte(on,1),1.10,max(zoom-0.0009,1.00))"
+            z_expr = "if(lte(on,1),1.16,max(zoom-0.0015,1.02))"
+            x_expr = "iw/2-(iw/zoom/2)"
+            y_expr = f"(ih-ih/zoom)*(on/{frames})"
 
         bg_chain = (
-            f"[0:v]scale=1200:2134,"
-            f"zoompan=z='{z_expr}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
-            f"d={frames}:s=1080x1920:fps=30[bg]"
+            f"[0:v]scale=1260:2240,"
+            f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':"
+            f"d={frames}:s=1080x1920:fps=30,"
+            f"eq=contrast=1.07:saturation=1.15:brightness=-0.04[bg]"
         )
 
+        slide_dir = 1 if i % 2 == 0 else -1
         if is_video:
             mode = vid_meta.get("mode", "alpha")
             hex_c = vid_meta.get("hex", "0x00FF00")
@@ -883,29 +925,29 @@ def render_video(plan: dict, ass_path: Path, out_mp4: Path) -> None:
             if mode == "greenscreen":
                 p_chain = (
                     f"[1:v]fps=30,format=rgba,colorkey={hex_c}:0.26:0.10,"
-                    f"despill=type=green,scale=820:820:force_original_aspect_ratio=decrease[p]"
+                    f"despill=type=green,scale=830:830:force_original_aspect_ratio=decrease[p]"
                 )
             elif mode == "bluescreen":
                 p_chain = (
                     f"[1:v]fps=30,format=rgba,colorkey={hex_c}:0.26:0.10,"
-                    f"despill=type=blue,scale=820:820:force_original_aspect_ratio=decrease[p]"
+                    f"despill=type=blue,scale=830:830:force_original_aspect_ratio=decrease[p]"
                 )
             else:
-                p_chain = "[1:v]fps=30,format=rgba,scale=820:820:force_original_aspect_ratio=decrease[p]"
+                p_chain = "[1:v]fps=30,format=rgba,scale=830:830:force_original_aspect_ratio=decrease[p]"
 
             ov_chain = (
-                "[bg][p]overlay=x='(W-w)/2':"
-                "y='310+if(lt(t,0.20),(0.20-t)*180,0)':shortest=1,format=yuv420p[v]"
+                f"[bg][p]overlay=x='(W-w)/2+if(lt(t,0.15),{slide_dir}*(0.15-t)*240,0)':"
+                "y='295+if(lt(t,0.15),(0.15-t)*260,0)':shortest=1,format=yuv420p[v]"
             )
             poulpy_input_args = ["-stream_loop", "-1", *dec_args, "-i", str(media_path)]
         else:
             p_chain = (
-                "[1:v]format=rgba,scale=790:790,"
-                "rotate='0.045*sin(2*PI*t/1.8)':ow=900:oh=900:c=none[p]"
+                "[1:v]format=rgba,scale=800:800,"
+                "rotate='0.055*sin(2*PI*t/1.25)':ow=920:oh=920:c=none[p]"
             )
             ov_chain = (
-                "[bg][p]overlay=x='(W-w)/2+22*sin(2*PI*t/2.7)':"
-                "y='275+24*sin(2*PI*t/1.35)+if(lt(t,0.22),(0.22-t)*220,0)':"
+                f"[bg][p]overlay=x='(W-w)/2+20*sin(2*PI*t/1.9)+if(lt(t,0.16),{slide_dir}*(0.16-t)*260,0)':"
+                "y='265+18*sin(2*PI*t/0.90)+if(lt(t,0.16),(0.16-t)*290,0)':"
                 "shortest=1,format=yuv420p[v]"
             )
             poulpy_input_args = ["-loop", "1", "-r", "30", "-i", str(media_path)]
@@ -963,7 +1005,16 @@ def render_video(plan: dict, ass_path: Path, out_mp4: Path) -> None:
     rel_fonts = fonts_dir.relative_to(BASE_DIR).as_posix()
     ass_filter = f"ass={rel_ass}:fontsdir={rel_fonts}"
 
+    # Chaîne audio Broadcast : coupe-bas + chaleur 210Hz + clarté 3.6kHz + compresseur
+    voice_fx = (
+        "highpass=f=85,"
+        "equalizer=f=210:width_type=o:width=1.2:g=2.2,"
+        "equalizer=f=3600:width_type=o:width=1.4:g=2.0,"
+        "acompressor=threshold=0.125:ratio=3:attack=8:release=110:makeup=1.55"
+    )
+
     if music_files:
+        # volume=1.92 compense la division par 2 de amix=inputs=2 pour garder une voix puissante
         subprocess.run(
             [
                 "ffmpeg", "-y",
@@ -971,8 +1022,11 @@ def render_video(plan: dict, ass_path: Path, out_mp4: Path) -> None:
                 "-i", str(full_voice),
                 "-stream_loop", "-1", "-i", str(music_files[0]),
                 "-filter_complex",
-                f"[0:v]{ass_filter}[v];[1:a]volume=1.0[va];[2:a]volume=0.08[ma];"
-                f"[va][ma]amix=inputs=2:duration=first:dropout_transition=2[a]",
+                f"[0:v]{ass_filter}[v];"
+                f"[1:a]{voice_fx}[va];"
+                f"[2:a]highpass=f=120,lowpass=f=8500,volume=0.10[ma];"
+                f"[va][ma]amix=inputs=2:duration=first:dropout_transition=2,"
+                f"volume=1.92,alimiter=limit=0.95[a]",
                 "-map", "[v]", "-map", "[a]",
                 "-c:v", "libx264", "-preset", "fast", "-crf", "20",
                 "-c:a", "aac", "-b:a", "192k", "-shortest",
@@ -987,7 +1041,9 @@ def render_video(plan: dict, ass_path: Path, out_mp4: Path) -> None:
                 "ffmpeg", "-y",
                 "-i", str(raw_video),
                 "-i", str(full_voice),
-                "-vf", ass_filter,
+                "-filter_complex",
+                f"[0:v]{ass_filter}[v];[1:a]{voice_fx},alimiter=limit=0.95[a]",
+                "-map", "[v]", "-map", "[a]",
                 "-c:v", "libx264", "-preset", "fast", "-crf", "20",
                 "-c:a", "aac", "-b:a", "192k", "-shortest",
                 str(out_mp4),
@@ -1240,27 +1296,29 @@ async def step_generate() -> None:
         seg["audio_dur"] = audio_dur
         raw_voice_total += audio_dur
 
-    default_pause = 0.28
-    needed_total_pauses = MIN_VIDEO_DURATION_SEC - (COVER_INTRO_SEC + raw_voice_total)
-    pad_each = max(default_pause, needed_total_pauses / max(1, len(segments)))
+    # Edge-TTS inclut déjà ~0.22s de silence en fin de piste : 0.06s suffit pour une respiration naturelle
+    base_pauses = [0.16 if idx == 0 else 0.06 for idx in range(len(segments))]
+    extra_needed = max(0.0, MIN_VIDEO_DURATION_SEC - (COVER_INTRO_SEC + raw_voice_total + sum(base_pauses)))
+    extra_per_seg = extra_needed / max(1, len(segments))
 
     ass_chunks = []
     cursor = COVER_INTRO_SEC
 
-    for seg in segments:
-        seg["final_dur"] = seg["audio_dur"] + pad_each
+    for idx_seg, seg in enumerate(segments):
+        seg["final_dur"] = seg["audio_dur"] + base_pauses[idx_seg] + extra_per_seg
         wt = seg["word_timings"]
         if not wt:
             raw_words = seg["text"].split()
             step = seg["audio_dur"] / max(1, len(raw_words))
             wt = [{"word": w, "start": k * step, "end": (k + 1) * step} for k, w in enumerate(raw_words)]
 
+        # Groupes courts (max 3 mots / 15 caractères) adaptés à la police 82px
         grouped = []
         cur_grp = []
         cur_len = 0
         for item in wt:
             w_len = len(item["word"])
-            if cur_grp and (len(cur_grp) >= 3 or cur_len + 1 + w_len > 18):
+            if cur_grp and (len(cur_grp) >= 3 or cur_len + 1 + w_len > 15):
                 grouped.append(cur_grp)
                 cur_grp = [item]
                 cur_len = w_len
@@ -1270,11 +1328,23 @@ async def step_generate() -> None:
         if cur_grp:
             grouped.append(cur_grp)
 
-        for grp in grouped:
+        for k, grp in enumerate(grouped):
+            c_start = cursor + grp[0]["start"]
+            raw_end = cursor + grp[-1]["end"] + 0.10
+            if k + 1 < len(grouped):
+                next_start = cursor + grouped[k + 1][0]["start"]
+                # Verrouille la fin sur le début du suivant : aucun chevauchement ni saut vertical
+                if next_start - (cursor + grp[-1]["end"]) < 0.24:
+                    c_end = next_start
+                else:
+                    c_end = min(raw_end, next_start - 0.01)
+            else:
+                c_end = min(raw_end, cursor + seg["final_dur"] - 0.02)
+
             ass_chunks.append({
                 "words": [x["word"] for x in grp],
-                "start": cursor + grp[0]["start"],
-                "end": cursor + grp[-1]["end"] + 0.08,
+                "start": c_start,
+                "end": max(c_start + 0.08, c_end),
                 "highlight": seg.get("highlight_word", ""),
             })
         cursor += seg["final_dur"]
