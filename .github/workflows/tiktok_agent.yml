@@ -1,1 +1,97 @@
+name: Poulpy Actu 6x Jour (Buffer)
 
+on:
+  schedule:
+    # Heures UTC (~07h30, 10h00, 12h30, 16h00, 19h00 et 21h30 heure de Paris en hiver ; +1h en été)
+    - cron: '30 6 * * *'
+    - cron: '0 9 * * *'
+    - cron: '30 11 * * *'
+    - cron: '0 15 * * *'
+    - cron: '0 18 * * *'
+    - cron: '30 20 * * *'
+  workflow_dispatch:
+    inputs:
+      publish_to_buffer:
+        description: 'Envoyer réellement la vidéo sur Buffer ?'
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  run_poulpy_agent:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      DO_PUBLISH: ${{ github.event_name == 'schedule' && 'true' || inputs.publish_to_buffer }}
+
+    steps:
+      - name: Récupérer le dépôt
+        uses: actions/checkout@v4
+
+      - name: Installer Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Installer FFmpeg, les polices et les librairies Python
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fontconfig fonts-dejavu-core fonts-noto-color-emoji
+          mkdir -p assets/fonts
+          if [ ! -f assets/fonts/Montserrat-ExtraBold.ttf ]; then
+            curl -sSL "https://raw.githubusercontent.com/JulietaUla/Montserrat/master/fonts/ttf/Montserrat-ExtraBold.ttf" \
+              -o assets/fonts/Montserrat-ExtraBold.ttf || true
+          fi
+          fc-cache -f
+          pip install -r requirements.txt
+
+      - name: Étape 1 — Générer la vidéo Poulpy Actu
+        env:
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
+        run: python agent_tiktok.py --step generate
+
+      - name: Exporter un aperçu téléchargeable (Artefact GitHub)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: poulpy-video-preview
+          path: |
+            output/final_poulpy.mp4
+            output/cover.png
+            output/caption.txt
+          retention-days: 3
+
+      - name: Étape 2 — Héberger la vidéo dans videos_ia/ pour Buffer
+        if: env.DO_PUBLISH == 'true'
+        run: |
+          git config user.name "poulpy-bot"
+          git config user.email "poulpy-bot@users.noreply.github.com"
+          git add -A videos_ia/
+          git diff --staged --quiet || git commit -m "chore: stage video for Buffer"
+          git pull --rebase origin "${GITHUB_REF_NAME}"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
+
+      - name: Étape 3 — Envoyer la vidéo à Buffer
+        if: env.DO_PUBLISH == 'true'
+        env:
+          BUFFER_ACCESS_TOKEN: ${{ secrets.BUFFER_ACCESS_TOKEN }}
+          BUFFER_CHANNEL_ID: ${{ secrets.BUFFER_CHANNEL_ID }}
+          BUFFER_WEBHOOK_URL: ${{ secrets.BUFFER_WEBHOOK_URL }}
+          BUFFER_API_MODE: 'graphql'
+          BUFFER_POST_MODE: 'shareNow'
+        run: python agent_tiktok.py --step publish
+
+      - name: Étape 4 — Sauvegarder history.json après envoi Buffer
+        if: env.DO_PUBLISH == 'true'
+        run: |
+          git add data/history.json
+          git diff --staged --quiet || git commit -m "chore: update published news history"
+          git pull --rebase origin "${GITHUB_REF_NAME}"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
