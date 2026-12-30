@@ -1,4 +1,5 @@
 import argparse
+import array
 import asyncio
 import base64
 import calendar
@@ -6,11 +7,13 @@ from collections import deque
 import inspect
 import io
 import json
+import math
 import os
 import re
 import shutil
 import subprocess
 import time
+import unicodedata
 from pathlib import Path
 
 import edge_tts
@@ -29,12 +32,14 @@ GREENSCREEN_DIR = OUTPUT_DIR / "poulpy_fond_vert"
 PENDING_POST_PATH = OUTPUT_DIR / "pending_post.json"
 
 VOICE_NAME = os.getenv("POULPY_VOICE", "fr-FR-RemyMultilingualNeural")
-VOICE_RATE = os.getenv("POULPY_VOICE_RATE", "+6%")
+VOICE_RATE_HOOK = os.getenv("POULPY_VOICE_RATE_HOOK", "-2%")
+VOICE_RATE_BODY = os.getenv("POULPY_VOICE_RATE", "+3%")
 VOICE_PITCH = os.getenv("POULPY_VOICE_PITCH", "+0Hz")
 
 # Durée minimale ciblée à 66.5s pour rester au-dessus de 1 min 05 s (65s)
 MIN_VIDEO_DURATION_SEC = float(os.getenv("MIN_VIDEO_DURATION_SEC", "66.5"))
-COVER_INTRO_SEC = 0.12  # 4 frames à 30 fps en début de vidéo (0 ms) pour la miniature
+COVER_FRAMES = 4
+COVER_INTRO_SEC = COVER_FRAMES / 30.0  # 4 frames exactes à 30 fps (0.1333s) pour la miniature
 
 RSS_FEEDS = [
     ("Google News 1h", "https://news.google.com/rss/search?q=when:1h&hl=fr&gl=FR&ceid=FR:fr"),
@@ -49,6 +54,68 @@ THEME_PALETTES = {
     "emerald_green": ((25, 165, 95), (10, 60, 35)),
     "neon_purple": ((145, 40, 220), (45, 10, 85)),
     "steel_blue": ((25, 115, 210), (10, 35, 80)),
+}
+
+# Guide sémantique automatique pour les poses connues (toute autre pose ajoutée dans asset/poulpy sera aussi détectée)
+KNOWN_POSE_GUIDES = {
+    "choque": "alerte, record, phénomène impressionnant, annonce choc ou chiffre spectaculaire",
+    "serieux": "explication factuelle posée, mesure officielle, contexte important ou conséquence sérieuse",
+    "explique": "pédagogie, décryptage d'un mécanisme, chiffre expliqué clairement avec regard engagé",
+    "question": "interrogation franche, mystère, question d'ouverture ou question finale au public",
+    "sceptique": "doute, nuance, promesse à vérifier, sourcil levé face à un paradoxe ou un piège",
+    "inquiet": "préoccupation, risque météo/santé/économique, tension ou alerte à surveiller",
+    "blase": "galère du quotidien, retard, hausse agaçante, ironie ou ras-le-bol léger",
+    "colere": "indignation, arnaque, abus manifeste, polémique vive ou injustice",
+    "idee": "déclic, solution concrète, astuce pratique, conseil utile ou point clé à retenir",
+    "malin": "clin d'œil complice, info insolite, ironie fine ou conclusion positive yeux ouverts",
+    "complice": "sourire complice yeux ouverts, anecdote insolite ou adresse directe sympathique",
+    "triste": "empathie, mauvaise nouvelle sociale ou écologique, perte ou constat touchant",
+    "peur": "frayeur, danger imminent, phénomène extrême ou fort suspense",
+    "fier": "succès, prouesse scientifique ou sportive, victoire ou record positif",
+    "rire": "situation cocasse, actu insolite drôle ou chute humoristique (interdit sur un sujet grave)",
+    "salut": "uniquement pour le segment 14 final (appel aux commentaires / au revoir)",
+    "outro": "uniquement pour le segment 14 final (appel aux commentaires)",
+    "content": (
+        "UNIQUEMENT sur une vraie bonne nouvelle réjouissante "
+        "(STRICTEMENT INTERDIT sur un danger, une crise, une perturbation ou une statistique neutre)"
+    ),
+    "zen": (
+        "UNIQUEMENT sur un conseil apaisant ou rassurant "
+        "(max 1 fois par vidéo, interdit sur un danger ou une statistique brute)"
+    ),
+}
+
+POSE_SYNONYM_CHAINS = {
+    "surprise": ["choque", "question", "serieux"],
+    "surpris": ["choque", "question", "serieux"],
+    "alerte": ["choque", "inquiet", "serieux"],
+    "etonne": ["choque", "question", "serieux"],
+    "neutre": ["explique", "serieux", "question"],
+    "grave": ["serieux", "inquiet", "choque"],
+    "pedagogue": ["explique", "serieux", "idee"],
+    "explication": ["explique", "serieux"],
+    "doute": ["sceptique", "question", "blase", "serieux"],
+    "curieux": ["question", "sceptique", "explique"],
+    "perplexe": ["sceptique", "question", "blase"],
+    "anxieux": ["inquiet", "peur", "serieux"],
+    "stresse": ["inquiet", "peur", "choque"],
+    "enerve": ["colere", "blase", "serieux"],
+    "furieux": ["colere", "blase", "choque"],
+    "agace": ["blase", "colere", "sceptique"],
+    "ironique": ["sceptique", "malin", "blase"],
+    "astuce": ["idee", "malin", "explique", "content"],
+    "conseil": ["idee", "explique", "zen", "serieux"],
+    "heureux": ["malin", "complice", "fier", "content"],
+    "joie": ["content", "fier", "malin"],
+    "positif": ["malin", "complice", "idee", "content"],
+    "sourire": ["malin", "complice", "content"],
+    "calme": ["zen", "serieux", "explique"],
+    "rassurant": ["zen", "explique", "malin", "serieux"],
+    "decu": ["triste", "blase", "serieux"],
+    "desole": ["triste", "inquiet", "serieux"],
+    "drole": ["rire", "malin", "complice", "content"],
+    "conclusion": ["salut", "outro", "question", "malin"],
+    "fin": ["salut", "outro", "question"],
 }
 
 # Tables de correspondance C (Pillow) pré-calculées pour le détourage vidéo fond vert / bleu
@@ -72,6 +139,124 @@ def get_asset_subdir(subdir_name: str, patterns: tuple[str, ...]) -> Path:
         if folder.exists():
             return folder
     return candidates[0]
+
+
+def normalize_pose_key(raw_name: str) -> str:
+    """
+    Normalise un nom de fichier ou de pose en clé sans accent ni numéro de variante.
+    Ex: 'Sérieux_2.mp4' -> 'serieux', 'choqué-3' -> 'choque', 'explique.mp4' -> 'explique'.
+    """
+    base = re.sub(r"_greenscreen$", "", (raw_name or "").strip(), flags=re.IGNORECASE)
+    base = unicodedata.normalize("NFKD", base.lower())
+    base = "".join(ch for ch in base if not unicodedata.combining(ch))
+    base = re.sub(r"[_\-\s]*\d+$", "", base)
+    return re.sub(r"[^a-z]", "", base)
+
+
+def discover_pose_catalog() -> dict[str, dict[str, list[Path]]]:
+    """
+    Scanne automatiquement asset/poulpy et asset/poulpy_loops pour détecter toutes
+    les expressions (et leurs variantes _2, _3...) disponibles en vidéo ou en image.
+    """
+    vid_exts = {".mp4", ".webm", ".mov"}
+    img_exts = {".png", ".jpg", ".jpeg", ".webp"}
+    folders = [
+        get_asset_subdir("poulpy_loops", ("*.mp4", "*.webm", "*.mov")),
+        get_asset_subdir("poulpy", ("*.mp4", "*.webm", "*.mov", "*.png", "*.jpg", "*.jpeg", "*.webp")),
+    ]
+
+    catalog: dict[str, dict[str, list[Path]]] = {}
+    seen_paths: set[Path] = set()
+
+    for folder in folders:
+        if not folder.exists():
+            continue
+        for p in sorted(folder.iterdir()):
+            if not p.is_file():
+                continue
+            resolved = p.resolve()
+            if resolved in seen_paths:
+                continue
+            ext = p.suffix.lower()
+            if ext not in vid_exts and ext not in img_exts:
+                continue
+            key = normalize_pose_key(p.stem)
+            if not key or key in {"placeholder", "placeholderpoulpy"}:
+                continue
+            seen_paths.add(resolved)
+            entry = catalog.setdefault(key, {"videos": [], "images": []})
+            if ext in vid_exts:
+                entry["videos"].append(p)
+            else:
+                entry["images"].append(p)
+
+    if not catalog:
+        for default_pose in ("choque", "blase", "content", "zen", "serieux", "question"):
+            catalog[default_pose] = {"videos": [], "images": []}
+
+    return dict(sorted(catalog.items()))
+
+
+def match_available_pose(pose: str, catalog: dict[str, dict[str, list[Path]]]) -> str:
+    """Associe une pose demandée par le LLM à la meilleure pose réellement présente dans le dossier."""
+    clean = normalize_pose_key(pose)
+    if clean in catalog:
+        return clean
+
+    for candidate in POSE_SYNONYM_CHAINS.get(clean, []):
+        if candidate in catalog:
+            return candidate
+
+    for preferred in ("explique", "serieux", "question", "choque"):
+        if preferred in catalog:
+            return preferred
+
+    return next(iter(catalog.keys()))
+
+
+def build_pose_prompt_rules(catalog: dict[str, dict[str, list[Path]]]) -> tuple[str, str]:
+    """Construit dynamiquement la liste JSON et les consignes émotionnelles des poses détectées."""
+    pose_names = list(catalog.keys())
+    poses_json_list = json.dumps(pose_names, ensure_ascii=False)
+    rule_lines = []
+    for p in pose_names:
+        desc = KNOWN_POSE_GUIDES.get(
+            p,
+            f"utilise cette expression uniquement lorsque l'émotion ou l'action correspond clairement à '{p}'",
+        )
+        rule_lines.append(f'   - "{p}" : {desc}.')
+    return poses_json_list, "\n".join(rule_lines)
+
+
+def diversify_segment_poses(plan: dict, catalog: dict[str, dict[str, list[Path]]]) -> None:
+    """Valide toutes les poses du plan et évite que deux segments consécutifs aient la même pose."""
+    plan["cover_pose"] = match_available_pose(plan.get("cover_pose", "choque"), catalog)
+    segments = plan.get("segments", [])
+    n_seg = len(segments)
+    available = list(catalog.keys())
+
+    neutral_rotations = [
+        p for p in ("explique", "serieux", "sceptique", "question", "inquiet", "idee", "malin", "blase", "choque")
+        if p in catalog
+    ] or available
+
+    prev_pose = ""
+    for idx, seg in enumerate(segments):
+        pose = match_available_pose(seg.get("pose", "serieux"), catalog)
+
+        # Réserve salut/outro au dernier segment si d'autres poses existent
+        if pose in {"salut", "outro"} and idx < n_seg - 1 and len(available) > 1:
+            pose = match_available_pose("explique", catalog)
+
+        if pose == prev_pose and len(available) > 1:
+            next_raw = match_available_pose(segments[idx + 1].get("pose", ""), catalog) if idx + 1 < n_seg else ""
+            for alt in neutral_rotations:
+                if alt != prev_pose and alt != next_raw:
+                    pose = alt
+                    break
+
+        seg["pose"] = pose
+        prev_pose = pose
 
 
 def load_history() -> list:
@@ -100,7 +285,6 @@ def cleanup_old_transit_videos(max_age_hours: int = 48) -> None:
             continue
         if not path.is_file():
             continue
-        # Sur GitHub Actions, git checkout remet st_mtime à l'heure actuelle : on lit le timestamp du nom
         ts_match = re.search(r"_(\d{10,})\.", path.name)
         file_ts = float(ts_match.group(1)) if ts_match else path.stat().st_mtime
         if file_ts < cutoff:
@@ -280,7 +464,7 @@ def ask_groq_json(
                 sys_content += "\n\nRéponds UNIQUEMENT avec un objet JSON valide sur une seule ligne, sans texte autour."
             if cur_max_tokens <= 1050 and min_needed_tokens >= 700:
                 sys_content += (
-                    "\nIMPORTANT : sois ultra-concis dans bg_prompt (5 mots anglais max) et compacte le JSON "
+                    "\nIMPORTANT : sois ultra-concis dans bg_prompt (6 mots anglais max) et compacte le JSON "
                     "sans indentation pour tenir sous 900 tokens."
                 )
 
@@ -366,7 +550,10 @@ def ask_groq_json(
     raise RuntimeError(f"Tous les modèles Groq testés ont échoué. Dernière erreur : {last_error}")
 
 
-def select_and_script_news(candidates: list) -> tuple[dict, dict]:
+def select_and_script_news(
+    candidates: list,
+    pose_catalog: dict[str, dict[str, list[Path]]],
+) -> tuple[dict, dict]:
     client = Groq(api_key=os.environ["GROQ_API_KEY"])
     candidate_models = get_ranked_groq_models(client)
 
@@ -410,46 +597,57 @@ def select_and_script_news(candidates: list) -> tuple[dict, dict]:
         f"Contenu extrait : {article_text[:3600]}"
     )
 
-    script_prompt = """
-Génère en JSON strict le paquet de production d'une vidéo TikTok 'Poulpy t'explique' d'environ 1 minute 10 (~220 mots parlés au total).
-Ne perds surtout pas de temps à compter les mots un par un : écris naturellement avec un rythme oral fluide.
+    poses_json_list, pose_rules_block = build_pose_prompt_rules(pose_catalog)
+    sample_hook_pose = "choque" if "choque" in pose_catalog else next(iter(pose_catalog.keys()))
+
+    script_prompt = f"""
+Génère en JSON strict le paquet de production d'une vidéo TikTok 'Poulpy t'explique' d'environ 1 minute 08 à 1 minute 12 (~215 à 225 mots parlés au total).
 Règles impératives :
-1. Utilise UNIQUEMENT les faits présents dans la source fournie (n'invente aucun chiffre absent du texte).
-2. Style 100 % ORAL et naturel pour synthèse vocale : phrases punchy, tutoiement ("tu"), connecteurs parlés naturels ("En gros,", "Concrètement,", "Le truc, c'est que...", "Résultat :"), virgules de respiration bien placées. Écris "euros" et "pour cent" en toutes lettres (jamais "€" ou "%") pour une diction fluide.
-3. 14 segments dans "segments" :
-   - Segment 1 (HOOK ÉCLAIR très court, ~10 mots, moins de 3 secondes) : question ou constat choc ultra-accrocheur qui finit par "Poulpy t'explique !"
-   - Segments 2 à 5 (1 à 2 phrases fluides, ~16 mots par segment) : ce qui vient de tomber concrètement (qui, quoi, où, quand).
-   - Segments 6 à 10 (1 à 2 phrases fluides, ~17 mots par segment) : pourquoi ça fait réagir, les chiffres ou mécanismes clés expliqués simplement.
-   - Segments 11 à 13 (1 à 2 phrases fluides, ~16 mots par segment) : l'impact concret pour nous au quotidien ou le match des arguments.
-   - Segment 14 (~14 mots) : question tranchée pour déclencher les avis en commentaires.
-4. "cover_title" : 2 ou 3 mots COURTS MAXIMUM en MAJUSCULES sans émoji (ex: "PRIX DU TRAIN", "PANNE SUR L'ISS", "ALERTE MÉTÉO").
+1. FIDÉLITÉ & ZÉRO RÉPÉTITION : utilise UNIQUEMENT les faits présents dans la source fournie (n'invente aucun chiffre). INTERDICTION de répéter deux fois la même statistique ou la même idée reformulée ailleurs dans la vidéo : chaque segment doit faire avancer l'explication.
+2. FLUIDITÉ ORALE & FRANÇAIS NATUREL :
+   - Style oral limpide, tutoiement ("tu"), français idiomatique irréprochable (vérifie le sens exact des mots : ne confonds jamais "prévenir" et "prévoir", ni "du jour au lendemain" avec "dès aujourd'hui").
+   - Évite les tics répétitifs : utilise AU MAXIMUM 2 connecteurs parlés sur l'ensemble des 14 segments (ne cumule pas "En gros", "Concrètement", "Le truc, c'est que", "Résultat").
+   - Arrondis les pourcentages à virgule lourds à l'oral (ex: dis "près de 32 pour cent" au lieu de "31,8 pour cent", et n'aligne jamais 3 pourcentages à la suite dans la même phrase). Écris le nombre en chiffres suivi de "pour cent" ou "euros" en toutes lettres (ex: "60 pour cent", "50 euros") pour une diction fluide.
+   - Ne cite jamais de sigles ou noms de revues anglaises difficiles à prononcer en français (ex: remplace "PLOS ONE" par "une étude scientifique").
+3. PROGRESSION NARRATIVE EN 14 SEGMENTS :
+   - Segment 1 (HOOK CLAIR ET PERCUTANT, 8 à 11 mots max) : question ou constat choc facile à comprendre immédiatement, qui finit exactement par "Poulpy t'explique !"
+   - Segments 2 à 4 (~16 mots par segment) : ce qui vient de se passer concrètement (qui, quoi, où, quand).
+   - Segments 5 à 8 (~17 mots par segment) : le mécanisme, la cause ou le contexte expliqué simplement étape par étape.
+   - Segments 9 à 11 (~17 mots par segment) : les chiffres clés (cités une seule fois), les coulisses ou un exemple parlant.
+   - Segments 12 à 13 (~16 mots par segment) : les conséquences concrètes au quotidien ou pour la suite.
+   - Segment 14 (~14 mots) : question ouverte tranchée pour déclencher les avis en commentaires.
+4. "cover_title" : 2 ou 3 mots COURTS MAXIMUM en MAJUSCULES sans émoji (ex: "PRIX DU TRAIN", "KILAUEA EN FEU", "ALERTE MÉTÉO").
 5. "theme_color" : une valeur parmi ["red_fire", "emerald_green", "neon_purple", "steel_blue"].
-6. "cover_pose" et chaque "pose" de segment : une valeur parmi ["choque", "blase", "content", "zen", "serieux", "question"]. Change de pose à chaque segment !
-7. "highlight_word" : 1 mot fort présent exactement dans "text" du segment à mettre en valeur à l'écran.
-8. "bg_prompt" : courte description en anglais (8 à 12 mots) d'un décor lié au segment, SANS texte ni poulpe (ex: "modern supermarket checkout counter, dramatic warm light, no text, no characters").
-9. "bg_query" : 2 mots anglais simples pour photo de secours (ex: "train station", "space station").
+6. "visual_topic_en" : le sujet visuel concret global de la vidéo en 2 ou 3 mots anglais (ex: "Hawaii volcano lava", "high speed train").
+7. COHÉRENCE ÉMOTIONNELLE DES POSES ("cover_pose" et chaque "pose" de segment, exactement parmi {poses_json_list}) :
+{pose_rules_block}
+   Varie les expressions d'un segment à l'autre : ne mets jamais deux fois la même pose sur deux segments consécutifs.
+8. "highlight_word" : 1 mot fort présent exactement dans "text" du segment à mettre en valeur à l'écran.
+9. "bg_prompt" : décor grand angle en anglais (10 à 14 mots) directement lié au sujet global ET au segment, SANS visage humain, SANS personnage, SANS texte ni poulpe (ex: "wide aerial view of glowing lava fissure on Kilauea volcano Hawaii at dusk, no people, no text").
+10. "bg_query" : 3 mots anglais concrets décrivant un lieu ou objet précis du sujet sans portrait humain (ex: "volcano lava eruption", "airport runway airplanes").
 
 Format JSON attendu :
-{
+{{
   "cover_title": "FIN DES TICKETS",
   "theme_color": "emerald_green",
-  "cover_pose": "choque",
-  "caption_seo": "Accroche SEO...\n\n📌 Ce qu'il faut retenir :\n• Point 1\n• Point 2\n• Point 3\n\nSource : ...\nTu trouves ça logique ou abusé ? 👇\n\n#poulpytexplique #actualites #decryptage #france #info",
+  "cover_pose": "{sample_hook_pose}",
+  "visual_topic_en": "supermarket receipt checkout",
+  "caption_seo": "Accroche SEO...\\n\\n📌 Ce qu'il faut retenir :\\n• Point 1\\n• Point 2\\n• Point 3\\n\\nSource : ...\\nTu trouves ça logique ou abusé ? 👇\\n\\n#poulpytexplique #actualites #decryptage #france #info",
   "segments": [
-    {
+    {{
       "text": "Les tickets de caisse bientôt finis pour de bon ? Poulpy t'explique !",
-      "pose": "choque",
+      "pose": "{sample_hook_pose}",
       "highlight_word": "finis",
-      "bg_prompt": "modern supermarket checkout counter, warm light, no text, no characters",
-      "bg_query": "supermarket checkout"
-    }
+      "bg_prompt": "wide view of empty modern supermarket checkout counter, warm lighting, no people, no text",
+      "bg_query": "supermarket checkout counter"
+    }}
   ]
-}
+}}
 """
     plan = ask_groq_json(
         client=client,
         candidate_models=candidate_models,
-        temperature=0.5,
+        temperature=0.45,
         max_output_tokens=3200,
         min_needed_tokens=850,
         system_prompt=script_prompt,
@@ -465,15 +663,16 @@ Format JSON attendu :
             plan = ask_groq_json(
                 client=client,
                 candidate_models=candidate_models,
-                temperature=0.5,
+                temperature=0.45,
                 max_output_tokens=3400,
                 min_needed_tokens=900,
                 system_prompt=script_prompt,
                 user_prompt=(
                     f"{source_context}\n\n"
                     f"Ton premier jet était trop court ({total_words} mots). "
-                    f"Garde un Segment 1 très court, mais développe davantage chaque explication des segments 2 à 14 "
-                    f"avec deux phrases parlées complètes par segment pour atteindre environ 220 mots au total, sans inventer de faits."
+                    f"Garde un Segment 1 court et percutant, mais développe chaque explication des segments 2 à 14 "
+                    f"avec de nouveaux détails factuels de l'article (sans jamais répéter la même statistique) "
+                    f"pour atteindre environ 220 mots au total."
                 ),
             )
             new_words = sum(len(s.get("text", "").split()) for s in plan.get("segments", []))
@@ -481,10 +680,38 @@ Format JSON attendu :
         except Exception as exc:
             print(f"[SCRIPT] Conservation du premier jet ({exc})")
 
+    diversify_segment_poses(plan, pose_catalog)
     return chosen, plan
 
 
-def generate_bg_image(prompt: str, bg_query: str, theme_color: str, dest: Path) -> Path:
+def polish_bg_image(img: Image.Image, blur_radius: float) -> Image.Image:
+    """Recadre en 9:16, floute légèrement le fond pour détacher Poulpy et assombrit la zone des sous-titres."""
+    img = ImageOps.fit(img.convert("RGB"), (1080, 1920), method=Image.Resampling.LANCZOS)
+    if blur_radius > 0:
+        img = img.filter(ImageFilter.GaussianBlur(radius=blur_radius))
+
+    rgba = img.convert("RGBA")
+    overlay = Image.new("RGBA", (1080, 1920), (0, 0, 0, 34))
+    odraw = ImageDraw.Draw(overlay)
+    for y in range(1120, 1920):
+        ratio = (y - 1120) / 800.0
+        alpha = int(34 + 120 * (ratio ** 1.3))
+        odraw.line([(0, y), (1080, y)], fill=(0, 0, 0, min(172, alpha)))
+
+    return Image.alpha_composite(rgba, overlay).convert("RGB")
+
+
+def generate_bg_image(
+    prompt: str,
+    bg_query: str,
+    visual_topic_en: str,
+    theme_color: str,
+    dest: Path,
+    used_urls: set[str] | None = None,
+) -> Path:
+    if used_urls is None:
+        used_urls = set()
+
     cf_account = os.getenv("CF_ACCOUNT_ID", "").strip()
     cf_token = os.getenv("CF_API_TOKEN", "").strip()
 
@@ -493,19 +720,22 @@ def generate_bg_image(prompt: str, bg_query: str, theme_color: str, dest: Path) 
             f"https://api.cloudflare.com/client/v4/accounts/{cf_account}"
             f"/ai/run/@cf/black-forest-labs/flux-1-schnell"
         )
-        full_prompt = f"{prompt}, vertical 9:16 composition, 3d stylized render, cinematic lighting"
+        full_prompt = (
+            f"{prompt}, wide angle environment shot, vertical 9:16 composition, "
+            f"cinematic lighting, shallow depth of field, no people, no faces, no text, no watermark"
+        )
         try:
             resp = requests.post(
                 cf_url,
                 headers={"Authorization": f"Bearer {cf_token}"},
-                json={"prompt": full_prompt, "steps": 4},
+                json={"prompt": full_prompt, "steps": 4, "width": 576, "height": 1024},
                 timeout=45,
             )
             if resp.status_code != 200:
                 resp = requests.post(
                     cf_url,
                     headers={"Authorization": f"Bearer {cf_token}"},
-                    json={"prompt": full_prompt},
+                    json={"prompt": full_prompt, "steps": 4},
                     timeout=45,
                 )
             if resp.status_code == 200:
@@ -515,9 +745,8 @@ def generate_bg_image(prompt: str, bg_query: str, theme_color: str, dest: Path) 
                     raw_bytes = base64.b64decode(b64)
                 else:
                     raw_bytes = resp.content
-                img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
-                img = ImageOps.fit(img, (1080, 1920), method=Image.Resampling.LANCZOS)
-                img.save(dest, "JPEG", quality=92)
+                img = Image.open(io.BytesIO(raw_bytes))
+                polish_bg_image(img, blur_radius=2.0).save(dest, "JPEG", quality=92)
                 return dest
             print(f"[CLOUDFLARE AI] Code {resp.status_code}: {resp.text[:180]}")
         except Exception as exc:
@@ -525,31 +754,63 @@ def generate_bg_image(prompt: str, bg_query: str, theme_color: str, dest: Path) 
 
     pixabay_key = os.getenv("PIXABAY_API_KEY", "").strip()
     if pixabay_key:
-        try:
-            r = requests.get(
-                "https://pixabay.com/api/",
-                params={
-                    "key": pixabay_key,
-                    "q": (bg_query or "news")[:90],
-                    "orientation": "vertical",
-                    "image_type": "photo",
-                    "safesearch": "true",
-                    "per_page": 5,
-                },
-                timeout=20,
-            )
-            if r.status_code == 200:
+        context_low = f"{visual_topic_en} {bg_query}".lower()
+        raw_banned = {
+            "portrait", "selfie", "face", "headshot", "model", "bride", "wedding",
+            "christmas", "advent", "santa", "easter", "halloween", "baby",
+        }
+        banned_tags = {t for t in raw_banned if t not in context_low}
+        human_tags = {"person", "woman", "man", "girl", "boy", "people"}
+
+        search_attempts = [
+            (f"{visual_topic_en} {bg_query}".strip(), "vertical"),
+            (bg_query.strip(), "vertical"),
+            (f"{visual_topic_en} {bg_query}".strip(), "all"),
+            (visual_topic_en.strip() or bg_query.strip(), "all"),
+        ]
+
+        for q_str, orient in search_attempts:
+            if not q_str:
+                continue
+            try:
+                r = requests.get(
+                    "https://pixabay.com/api/",
+                    params={
+                        "key": pixabay_key,
+                        "q": q_str[:95],
+                        "orientation": orient,
+                        "image_type": "photo",
+                        "safesearch": "true",
+                        "per_page": 18,
+                    },
+                    timeout=20,
+                )
+                if r.status_code != 200:
+                    continue
                 hits = r.json().get("hits", [])
-                if hits:
-                    img_url = hits[0].get("largeImageURL") or hits[0].get("webformatURL")
+                valid_hits = []
+                no_human_hits = []
+                for h in hits:
+                    u = h.get("largeImageURL") or h.get("webformatURL")
+                    if not u or u in used_urls:
+                        continue
+                    htags = {t.strip().lower() for t in h.get("tags", "").split(",")}
+                    if htags & banned_tags:
+                        continue
+                    valid_hits.append(u)
+                    if not (htags & human_tags):
+                        no_human_hits.append(u)
+
+                chosen_pool = no_human_hits or valid_hits
+                if chosen_pool:
+                    img_url = chosen_pool[0]
+                    used_urls.add(img_url)
                     img_bytes = requests.get(img_url, timeout=20).content
-                    img = Image.open(io.BytesIO(img_bytes)).convert("RGB")
-                    img = ImageOps.fit(img, (1080, 1920), method=Image.Resampling.LANCZOS)
-                    img = img.filter(ImageFilter.GaussianBlur(radius=3))
-                    img.save(dest, "JPEG", quality=90)
+                    img = Image.open(io.BytesIO(img_bytes))
+                    polish_bg_image(img, blur_radius=4.2).save(dest, "JPEG", quality=90)
                     return dest
-        except Exception as exc:
-            print(f"[PIXABAY] Fallback dégradé ({exc})")
+            except Exception as exc:
+                print(f"[PIXABAY] Essai '{q_str}' ({orient}) échoué ({exc})")
 
     top_c, bot_c = THEME_PALETTES.get(theme_color, THEME_PALETTES["red_fire"])
     grad = Image.new("RGB", (1080, 1920))
@@ -575,6 +836,19 @@ def resolve_font(size: int) -> ImageFont.FreeTypeFont:
         if path.exists():
             return ImageFont.truetype(str(path), size=size)
     return ImageFont.load_default()
+
+
+def _fit_rgba_sprite(img: Image.Image, out_path: Path) -> Path:
+    bbox = img.getbbox()
+    if bbox:
+        img = img.crop(bbox)
+    img.thumbnail((880, 880), Image.Resampling.LANCZOS)
+    canvas = Image.new("RGBA", (920, 920), (0, 0, 0, 0))
+    cx = (920 - img.width) // 2
+    cy = 920 - img.height - 12
+    canvas.alpha_composite(img, (cx, max(0, cy)))
+    canvas.save(out_path, "PNG")
+    return out_path
 
 
 def remove_outer_white_bg(src_path: Path) -> Path:
@@ -636,52 +910,60 @@ def remove_outer_white_bg(src_path: Path) -> Path:
                             elif green_corners >= 2 and a > 0 and g > max(r, b):
                                 px[nx, ny] = (r, max(r, b), b, a)
 
-    bbox = img.getbbox()
-    if bbox:
-        img = img.crop(bbox)
-
-    img.thumbnail((880, 880), Image.Resampling.LANCZOS)
-    canvas = Image.new("RGBA", (920, 920), (0, 0, 0, 0))
-    cx = (920 - img.width) // 2
-    cy = 920 - img.height - 12
-    canvas.alpha_composite(img, (cx, max(0, cy)))
-    canvas.save(cached, "PNG")
-    return cached
+    return _fit_rgba_sprite(img, cached)
 
 
-def extract_first_frame(video_path: Path) -> Path:
+def extract_first_frame(video_path: Path, decoder_args: list[str] | None = None) -> Path:
     frame_png = TEMP_DIR / f"first_frame_{video_path.stem}.png"
     if not frame_png.exists():
+        dec = decoder_args or []
         subprocess.run(
-            ["ffmpeg", "-y", "-i", str(video_path), "-frames:v", "1", str(frame_png)],
+            ["ffmpeg", "-y", "-v", "error", *dec, "-i", str(video_path), "-frames:v", "1", str(frame_png)],
             check=True,
         )
     return frame_png
 
 
-def resolve_poulpy_png(pose: str) -> Path:
-    poulpy_dir = get_asset_subdir("poulpy", ("*.png", "*.jpg", "*.jpeg", "*.webp", "*.mp4", "*.webm"))
-    poulpy_dir.mkdir(parents=True, exist_ok=True)
+def extract_clean_video_sprite(video_path: Path) -> Path:
+    """Extrait un sprite PNG détouré proprement depuis une vidéo (fond vert, bleu, blanc ou alpha)."""
+    cached = TEMP_DIR / f"vsprite_{video_path.stem}.png"
+    if cached.exists():
+        return cached
 
-    img_files = [
-        p for p in sorted(poulpy_dir.iterdir())
-        if p.is_file() and p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}
-    ]
-    for p in img_files:
-        if p.stem.lower().startswith(pose.lower()):
-            return remove_outer_white_bg(p)
-    if img_files:
-        return remove_outer_white_bg(img_files[0])
+    meta = inspect_video_loop(video_path)
+    frame_png = extract_first_frame(video_path, meta.get("decoder_args", []))
+    mode = meta.get("mode", "alpha")
 
-    vid_files = [
-        p for p in sorted(poulpy_dir.iterdir())
-        if p.is_file() and p.suffix.lower() in {".mp4", ".webm", ".mov"}
-    ]
-    for p in vid_files:
-        if p.stem.lower().startswith(pose.lower()):
-            return remove_outer_white_bg(extract_first_frame(p))
-    if vid_files:
-        return remove_outer_white_bg(extract_first_frame(vid_files[0]))
+    if mode in {"greenscreen", "bluescreen"}:
+        rgb = Image.open(frame_png).convert("RGB")
+        rgb.thumbnail((920, 920), Image.Resampling.LANCZOS)
+        outer_thr, inner_thr = calibrate_chroma_thresholds(rgb, mode=mode)
+        luts = build_chroma_luts(outer_thr, inner_thr)
+        rgba = key_chroma_frame_pillow(rgb, luts, mode=mode)
+        return _fit_rgba_sprite(rgba, cached)
+
+    return remove_outer_white_bg(frame_png)
+
+
+def resolve_poulpy_png(
+    pose: str,
+    catalog: dict[str, dict[str, list[Path]]] | None = None,
+) -> Path:
+    """Résout le sprite fixe (pour cover.png), même si la nouvelle expression n'existe qu'en .mp4."""
+    cat = catalog or discover_pose_catalog()
+    matched = match_available_pose(pose, cat)
+    entry = cat.get(matched, {"videos": [], "images": []})
+
+    if entry["images"]:
+        return remove_outer_white_bg(entry["images"][0])
+    if entry["videos"]:
+        return extract_clean_video_sprite(entry["videos"][0])
+
+    for item in cat.values():
+        if item["images"]:
+            return remove_outer_white_bg(item["images"][0])
+        if item["videos"]:
+            return extract_clean_video_sprite(item["videos"][0])
 
     fallback = TEMP_DIR / "placeholder_poulpy.png"
     if not fallback.exists():
@@ -746,9 +1028,7 @@ def calibrate_chroma_thresholds(rgb_img: Image.Image, mode: str = "greenscreen")
     samples.sort()
     p10 = samples[max(0, int(len(samples) * 0.10))]
     p50 = samples[len(samples) // 2]
-    # outer_thr : traverse le vignettage/ombres du fond vert sans franchir le contour de Poulpy
     outer_thr = max(34, min(52, int(p10 * 0.45)))
-    # inner_thr : cible uniquement les poches de vert franc entre les tentacules
     inner_thr = max(outer_thr + 22, min(95, int(p50 * 0.55)))
     return outer_thr, inner_thr
 
@@ -805,7 +1085,6 @@ def key_chroma_frame_pillow(
     append_q = q.append
     popleft_q = q.popleft
 
-    # 1. Amorçage depuis les 4 bords extérieurs
     bot_offset = (sh - 1) * sw
     for x in range(sw):
         if cand[x]:
@@ -831,7 +1110,6 @@ def key_chroma_frame_pillow(
             bg_mask[ri] = 255
             append_q(ri)
 
-    # 2. Amorçage des espaces fermés de vert/bleu pur (ex: entre deux tentacules)
     pos = inner_seeds.find(255)
     while pos != -1:
         if cand[pos]:
@@ -840,7 +1118,6 @@ def key_chroma_frame_pillow(
             append_q(pos)
         pos = inner_seeds.find(255, pos + 1)
 
-    # 3. Propagation 4-connexe rapide
     sh_m1 = sh - 1
     while q:
         cur = popleft_q()
@@ -983,7 +1260,7 @@ def inspect_video_loop(video_path: Path) -> dict:
     probe_png = TEMP_DIR / f"probe_{video_path.stem}.png"
     if not probe_png.exists():
         subprocess.run(
-            ["ffmpeg", "-y", *decoder_args, "-i", str(video_path), "-frames:v", "1", str(probe_png)],
+            ["ffmpeg", "-y", "-v", "error", *decoder_args, "-i", str(video_path), "-frames:v", "1", str(probe_png)],
             check=True,
         )
 
@@ -1039,35 +1316,45 @@ def _finalize_video_choice(chosen_video: Path) -> tuple[Path, bool, dict]:
     return chosen_video, True, meta
 
 
-def resolve_poulpy_visual(pose: str) -> tuple[Path, bool, dict]:
-    loop_dirs = [
-        get_asset_subdir("poulpy_loops", ("*.mp4", "*.webm", "*.mov")),
-        get_asset_subdir("poulpy", ("*.mp4", "*.webm", "*.mov", "*.png")),
-    ]
-    vid_exts = {".webm", ".mp4", ".mov"}
+def resolve_poulpy_visual(
+    pose: str,
+    catalog: dict[str, dict[str, list[Path]]] | None = None,
+    usage_counts: dict[str, int] | None = None,
+) -> tuple[Path, bool, dict]:
+    """
+    Sélectionne l'animation vidéo correspondant à la pose demandée, et alterne automatiquement
+    entre les variantes (ex: serieux.mp4, serieux_2.mp4) si plusieurs fichiers existent.
+    """
+    cat = catalog or discover_pose_catalog()
+    matched = match_available_pose(pose, cat)
+    idx_use = (usage_counts or {}).get(matched, 0)
+    if usage_counts is not None:
+        usage_counts[matched] = idx_use + 1
 
-    found_videos = []
-    for d in loop_dirs:
-        if d.exists():
-            for p in sorted(d.iterdir()):
-                if p.is_file() and p.suffix.lower() in vid_exts and p not in found_videos:
-                    found_videos.append(p)
+    entry = cat.get(matched, {"videos": [], "images": []})
+    if entry["videos"]:
+        chosen_vid = entry["videos"][idx_use % len(entry["videos"])]
+        return _finalize_video_choice(chosen_vid)
 
-    for v in found_videos:
-        if v.stem.lower().startswith(pose.lower()):
-            return _finalize_video_choice(v)
+    if entry["images"]:
+        chosen_img = entry["images"][idx_use % len(entry["images"])]
+        return remove_outer_white_bg(chosen_img), False, {}
 
-    poulpy_dir = get_asset_subdir("poulpy", ("*.png", "*.jpg", "*.jpeg", "*.webp"))
-    has_pngs = poulpy_dir.exists() and any(
-        p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"} for p in poulpy_dir.iterdir() if p.is_file()
-    )
-    if found_videos and not has_pngs:
-        return _finalize_video_choice(found_videos[0])
+    all_videos = [v for item in cat.values() for v in item["videos"]]
+    if all_videos:
+        return _finalize_video_choice(all_videos[idx_use % len(all_videos)])
 
-    return resolve_poulpy_png(pose), False, {}
+    return resolve_poulpy_png(matched, cat), False, {}
 
 
-def build_cover(bg_path: Path, cover_title: str, theme_color: str, cover_pose: str, out_path: Path) -> None:
+def build_cover(
+    bg_path: Path,
+    cover_title: str,
+    theme_color: str,
+    cover_pose: str,
+    out_path: Path,
+    catalog: dict[str, dict[str, list[Path]]] | None = None,
+) -> None:
     base = Image.open(bg_path).convert("RGBA")
     top_c, bot_c = THEME_PALETTES.get(theme_color, THEME_PALETTES["red_fire"])
 
@@ -1081,7 +1368,7 @@ def build_cover(bg_path: Path, cover_title: str, theme_color: str, cover_pose: s
         vdraw.line([(0, y), (1080, y)], fill=(*bot_c, alpha))
     base = Image.alpha_composite(base, vignette)
 
-    poulpy = Image.open(resolve_poulpy_png(cover_pose)).convert("RGBA")
+    poulpy = Image.open(resolve_poulpy_png(cover_pose, catalog)).convert("RGBA")
     px = (1080 - poulpy.width) // 2
     py = 295
     base.alpha_composite(poulpy, (px, py))
@@ -1122,9 +1409,24 @@ def build_cover(bg_path: Path, cover_title: str, theme_color: str, cover_pose: s
     base.convert("RGB").save(out_path, "PNG")
 
 
-async def synthesize_segment_tts(text: str, mp3_path: Path) -> list[dict]:
-    spoken_input = re.sub(r"\bpoulpy\b", "Poulpi", text, flags=re.IGNORECASE)
-    kwargs = {"text": spoken_input, "voice": VOICE_NAME, "rate": VOICE_RATE, "pitch": VOICE_PITCH}
+def _estimate_word_timings(text: str, duration: float) -> list[dict]:
+    tokens = [w for w in text.replace("Poulpi,", "Poulpy").split() if w.strip()]
+    if not tokens:
+        return []
+    usable = max(0.12, duration - 0.08)
+    weights = [max(1, len(re.sub(r"\W+", "", w))) for w in tokens]
+    total_w = sum(weights)
+    cursor = 0.04
+    out = []
+    for w, weight in zip(tokens, weights):
+        span = usable * (weight / total_w)
+        out.append({"word": w, "start": cursor, "end": cursor + span})
+        cursor += span
+    return out
+
+
+async def _raw_edge_tts(spoken_input: str, mp3_path: Path, rate: str) -> list[dict]:
+    kwargs = {"text": spoken_input, "voice": VOICE_NAME, "rate": rate, "pitch": VOICE_PITCH}
     if "boundary" in inspect.signature(edge_tts.Communicate.__init__).parameters:
         kwargs["boundary"] = "WordBoundary"
 
@@ -1141,7 +1443,9 @@ async def synthesize_segment_tts(text: str, mp3_path: Path) -> list[dict]:
                 elif ctype == "WordBoundary":
                     start_s = chunk["offset"] / 10_000_000.0
                     dur_s = max(0.08, chunk["duration"] / 10_000_000.0)
-                    w_txt = chunk["text"]
+                    w_txt = chunk["text"].rstrip(",")
+                    if not w_txt.strip():
+                        continue
                     if w_txt.lower() == "poulpi":
                         w_txt = "Poulpy"
                     words.append({"word": w_txt, "start": start_s, "end": start_s + dur_s})
@@ -1156,6 +1460,169 @@ async def synthesize_segment_tts(text: str, mp3_path: Path) -> list[dict]:
             await asyncio.sleep(1.5)
 
     raise RuntimeError("Échec de génération audio edge-tts.")
+
+
+def _is_first_word_clipped(audio_path: Path, words: list[dict]) -> bool:
+    """Détecte dans le signal PCM si edge-tts a avalé ou muté le début de la phrase."""
+    if not words:
+        return False
+    try:
+        pcm = subprocess.check_output(
+            [
+                "ffmpeg", "-v", "error", "-i", str(audio_path),
+                "-f", "s16le", "-ac", "1", "-ar", "16000", "-",
+            ]
+        )
+        samples = array.array("h")
+        samples.frombytes(pcm)
+        if not samples:
+            return False
+
+        s0 = max(0, int(words[0]["start"] * 16000))
+        s1 = min(len(samples), max(s0 + 960, int(words[0]["end"] * 16000)))
+        peak_first = max((abs(x) for x in samples[s0:s1]), default=0)
+        if peak_first < 1100:
+            return True
+
+        first_audible_idx = next((idx for idx, val in enumerate(samples) if abs(val) > 1200), 0)
+        first_audible_sec = first_audible_idx / 16000.0
+        return (first_audible_sec - words[0]["start"]) > 0.16
+    except Exception:
+        return False
+
+
+async def synthesize_clean_wav(text: str, out_wav: Path, rate: str) -> list[dict]:
+    # Empêche la liaison anglaise "Pool-pit explique" tout en gardant "Poulpy" dans les sous-titres
+    spoken_input = re.sub(
+        r"\bpoulpy\s+(?=t['’]explique\b)",
+        "Poulpi, ",
+        text,
+        flags=re.IGNORECASE,
+    )
+    spoken_input = re.sub(r"\bpoulpy\b", "Poulpi", spoken_input, flags=re.IGNORECASE)
+
+    tmp_mp3 = out_wav.with_suffix(".raw.mp3")
+    words = await _raw_edge_tts(spoken_input, tmp_mp3, rate=rate)
+
+    if _is_first_word_clipped(tmp_mp3, words):
+        print(f"[TTS] Début avalé détecté sur '{text[:36]}...', correction par mot-amorce...")
+        carrier_mp3 = out_wav.with_suffix(".carrier.mp3")
+        c_words = await _raw_edge_tts(f"Alors. {spoken_input}", carrier_mp3, rate=rate)
+
+        start_idx = 1
+        if c_words and re.sub(r"\W+", "", c_words[0]["word"].lower()) == "alors":
+            while start_idx < len(c_words) and not re.sub(r"\W+", "", c_words[start_idx]["word"]):
+                start_idx += 1
+
+        if len(c_words) > start_idx:
+            cut_s = max(0.0, c_words[start_idx]["start"] - 0.035)
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-v", "error",
+                    "-i", str(carrier_mp3),
+                    "-af", f"atrim=start={cut_s:.4f},asetpts=PTS-STARTPTS",
+                    "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le",
+                    str(out_wav),
+                ],
+                check=True,
+            )
+            carrier_mp3.unlink(missing_ok=True)
+            tmp_mp3.unlink(missing_ok=True)
+            trimmed_words = [
+                {
+                    "word": w["word"],
+                    "start": max(0.0, w["start"] - cut_s),
+                    "end": max(0.06, w["end"] - cut_s),
+                }
+                for w in c_words[start_idx:]
+            ]
+            return trimmed_words
+        carrier_mp3.unlink(missing_ok=True)
+
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-v", "error", "-i", str(tmp_mp3),
+            "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le",
+            str(out_wav),
+        ],
+        check=True,
+    )
+    tmp_mp3.unlink(missing_ok=True)
+
+    if not words:
+        words = _estimate_word_timings(text, probe_duration(out_wav))
+    return words
+
+
+async def prepare_segment_voice(seg_idx: int, text: str, wav_dest: Path) -> list[dict]:
+    """
+    Prépare l'audio PCM 44.1 kHz d'un segment :
+    - Sur la Phrase 1 : amorce de 0.26 s après la miniature + débit posé (-2%) + vraie pause de 0.34 s avant 'Poulpy t'explique !'.
+    - Sur les phrases suivantes : amorce douce de 0.06 s + débit naturel (+3%).
+    """
+    if seg_idx == 0:
+        m = re.match(r"^(.*?)\s*(poulpy\s+t['’]explique\s*[!?.]*)\s*$", text.strip(), flags=re.IGNORECASE)
+        if m and m.group(1).strip():
+            hook_txt = m.group(1).strip()
+            if hook_txt[-1] not in ".?!:…":
+                hook_txt += " ?"
+
+            hook_wav = TEMP_DIR / "seg0_hook.wav"
+            sig_wav = TEMP_DIR / "seg0_sig.wav"
+
+            w_hook = await synthesize_clean_wav(hook_txt, hook_wav, rate=VOICE_RATE_HOOK)
+            dur_hook = probe_duration(hook_wav)
+            w_sig = await synthesize_clean_wav("Poulpi, t'explique !", sig_wav, rate=VOICE_RATE_HOOK)
+
+            lead_s = 0.26
+            pause_s = 0.34
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-v", "error",
+                    "-f", "lavfi", "-t", f"{lead_s:.3f}", "-i", "anullsrc=r=44100:cl=stereo",
+                    "-i", str(hook_wav),
+                    "-f", "lavfi", "-t", f"{pause_s:.3f}", "-i", "anullsrc=r=44100:cl=stereo",
+                    "-i", str(sig_wav),
+                    "-filter_complex",
+                    "[0:a][1:a][2:a][3:a]concat=n=4:v=0:a=1,aformat=sample_rates=44100:channel_layouts=stereo[a]",
+                    "-map", "[a]", "-c:a", "pcm_s16le",
+                    str(wav_dest),
+                ],
+                check=True,
+            )
+            hook_wav.unlink(missing_ok=True)
+            sig_wav.unlink(missing_ok=True)
+
+            combined = [
+                {"word": w["word"], "start": w["start"] + lead_s, "end": w["end"] + lead_s}
+                for w in w_hook
+            ]
+            sig_offset = lead_s + dur_hook + pause_s
+            combined.extend(
+                {"word": w["word"], "start": w["start"] + sig_offset, "end": w["end"] + sig_offset}
+                for w in w_sig
+            )
+            return combined
+
+    rate = VOICE_RATE_HOOK if seg_idx == 0 else VOICE_RATE_BODY
+    lead_s = 0.26 if seg_idx == 0 else 0.06
+    body_wav = TEMP_DIR / f"raw_body_{seg_idx:02d}.wav"
+    words = await synthesize_clean_wav(text, body_wav, rate=rate)
+
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "lavfi", "-t", f"{lead_s:.3f}", "-i", "anullsrc=r=44100:cl=stereo",
+            "-i", str(body_wav),
+            "-filter_complex",
+            "[0:a][1:a]concat=n=2:v=0:a=1,aformat=sample_rates=44100:channel_layouts=stereo[a]",
+            "-map", "[a]", "-c:a", "pcm_s16le",
+            str(wav_dest),
+        ],
+        check=True,
+    )
+    body_wav.unlink(missing_ok=True)
+    return [{"word": w["word"], "start": w["start"] + lead_s, "end": w["end"] + lead_s} for w in words]
 
 
 def probe_duration(media_path: Path) -> float:
@@ -1187,6 +1654,41 @@ def escape_ass(text: str) -> str:
     return text.replace("\\", "").replace("{", "(").replace("}", ")")
 
 
+def compact_subtitle_tokens(wt: list[dict]) -> list[dict]:
+    """Fusionne '60' + 'pour' + 'cent' en '60%' (et 'euros' -> '€') uniquement pour l'affichage sous-titres."""
+    out: list[dict] = []
+    i = 0
+    n = len(wt)
+    while i < n:
+        cur = dict(wt[i])
+        w_low = re.sub(r"\W+", "", cur["word"].lower())
+        prev_has_digit = bool(out) and any(c.isdigit() for c in out[-1]["word"])
+
+        if prev_has_digit and w_low == "pour" and i + 1 < n:
+            nxt_raw = wt[i + 1]["word"]
+            nxt_low = re.sub(r"\W+", "", nxt_raw.lower())
+            if nxt_low in {"cent", "cents"}:
+                punct = re.findall(r"[.,!?;:]+$", nxt_raw)
+                suffix = punct[0] if punct else ""
+                out[-1]["word"] = f"{out[-1]['word'].rstrip('.,!?;:')}%{suffix}"
+                out[-1]["end"] = wt[i + 1]["end"]
+                i += 2
+                continue
+
+        if prev_has_digit and w_low in {"pourcent", "pourcents", "euro", "euros", "dollar", "dollars"}:
+            punct = re.findall(r"[.,!?;:]+$", cur["word"])
+            suffix = punct[0] if punct else ""
+            sym = "%" if "pourcent" in w_low else ("€" if "euro" in w_low else "$")
+            out[-1]["word"] = f"{out[-1]['word'].rstrip('.,!?;:')}{sym}{suffix}"
+            out[-1]["end"] = cur["end"]
+            i += 1
+            continue
+
+        out.append(cur)
+        i += 1
+    return out
+
+
 def write_ass_subtitles(all_chunks: list[dict], ass_path: Path) -> None:
     header = """[Script Info]
 ScriptType: v4.00+
@@ -1196,7 +1698,7 @@ WrapStyle: 0
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Poulpy,Montserrat,82,&H00FFFFFF,&H000000FF,&H000D0D0D,&H96000000,-1,0,0,0,100,100,1.5,0,1,10,4,2,80,130,485,1
+Style: Poulpy,Montserrat,82,&H00FFFFFF,&H000000FF,&H000D0D0D,&H96000000,-1,0,0,0,100,100,1.5,0,1,11,6,2,80,130,485,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -1228,13 +1730,18 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     ass_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def render_video(plan: dict, ass_path: Path, out_mp4: Path) -> None:
+def render_video(
+    plan: dict,
+    ass_path: Path,
+    out_mp4: Path,
+    catalog: dict[str, dict[str, list[Path]]] | None = None,
+) -> None:
     cover_png = OUTPUT_DIR / "cover.png"
     cover_clip = TEMP_DIR / "cover_clip.mp4"
     subprocess.run(
         [
-            "ffmpeg", "-y", "-loop", "1", "-i", str(cover_png),
-            "-t", f"{COVER_INTRO_SEC:.2f}", "-r", "30",
+            "ffmpeg", "-y", "-v", "error", "-loop", "1", "-r", "30", "-i", str(cover_png),
+            "-frames:v", str(COVER_FRAMES),
             "-vf", "scale=1080:1920,format=yuv420p",
             "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
             str(cover_clip),
@@ -1245,20 +1752,25 @@ def render_video(plan: dict, ass_path: Path, out_mp4: Path) -> None:
     cover_wav = TEMP_DIR / "cover_silence.wav"
     subprocess.run(
         [
-            "ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
-            "-t", f"{COVER_INTRO_SEC:.2f}", str(cover_wav),
+            "ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
+            "-t", f"{COVER_INTRO_SEC:.6f}", "-c:a", "pcm_s16le", str(cover_wav),
         ],
         check=True,
     )
 
     video_clips = [cover_clip]
     audio_wavs = [cover_wav]
+    pose_usage_counts: dict[str, int] = {}
 
     for i, seg in enumerate(plan["segments"]):
+        frames = seg["frames"]
         dur = seg["final_dur"]
-        frames = max(15, int(round(dur * 30)))
         bg_path = seg["bg_path"]
-        media_path, is_video, vid_meta = resolve_poulpy_visual(seg.get("pose", "serieux"))
+        media_path, is_video, vid_meta = resolve_poulpy_visual(
+            seg.get("pose", "serieux"),
+            catalog=catalog,
+            usage_counts=pose_usage_counts,
+        )
         seg_clip = TEMP_DIR / f"seg_{i:02d}.mp4"
 
         cam_mode = i % 4
@@ -1283,7 +1795,7 @@ def render_video(plan: dict, ass_path: Path, out_mp4: Path) -> None:
             f"[0:v]scale=1260:2240,"
             f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':"
             f"d={frames}:s=1080x1920:fps=30,"
-            f"eq=contrast=1.07:saturation=1.15:brightness=-0.04[bg]"
+            f"eq=contrast=1.06:saturation=1.12:brightness=-0.01[bg]"
         )
 
         slide_dir = 1 if i % 2 == 0 else -1
@@ -1328,11 +1840,11 @@ def render_video(plan: dict, ass_path: Path, out_mp4: Path) -> None:
         vf_complex = f"{bg_chain};{p_chain};{ov_chain}"
         subprocess.run(
             [
-                "ffmpeg", "-y",
+                "ffmpeg", "-y", "-v", "error",
                 "-i", str(bg_path),
                 *poulpy_input_args,
                 "-filter_complex", vf_complex,
-                "-map", "[v]", "-t", f"{dur:.3f}", "-r", "30",
+                "-map", "[v]", "-frames:v", str(frames), "-r", "30",
                 "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
                 str(seg_clip),
             ],
@@ -1340,12 +1852,12 @@ def render_video(plan: dict, ass_path: Path, out_mp4: Path) -> None:
         )
         video_clips.append(seg_clip)
 
-        seg_wav = TEMP_DIR / f"seg_{i:02d}.wav"
+        seg_wav = TEMP_DIR / f"seg_{i:02d}_pad.wav"
         subprocess.run(
             [
-                "ffmpeg", "-y", "-i", str(seg["mp3_path"]),
-                "-af", "apad", "-t", f"{dur:.3f}",
-                "-ar", "44100", "-ac", "2",
+                "ffmpeg", "-y", "-v", "error", "-i", str(seg["wav_path"]),
+                "-af", f"apad,atrim=0:{dur:.6f}",
+                "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le",
                 str(seg_wav),
             ],
             check=True,
@@ -1356,7 +1868,7 @@ def render_video(plan: dict, ass_path: Path, out_mp4: Path) -> None:
     v_list.write_text("\n".join(f"file '{p.resolve()}'" for p in video_clips), encoding="utf-8")
     raw_video = TEMP_DIR / "raw_concat.mp4"
     subprocess.run(
-        ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(v_list), "-c", "copy", str(raw_video)],
+        ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(v_list), "-c", "copy", str(raw_video)],
         check=True,
     )
 
@@ -1364,7 +1876,10 @@ def render_video(plan: dict, ass_path: Path, out_mp4: Path) -> None:
     a_list.write_text("\n".join(f"file '{p.resolve()}'" for p in audio_wavs), encoding="utf-8")
     full_voice = TEMP_DIR / "voice_full.wav"
     subprocess.run(
-        ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(a_list), "-c", "copy", str(full_voice)],
+        [
+            "ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(a_list),
+            "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le", str(full_voice),
+        ],
         check=True,
     )
 
@@ -1372,6 +1887,22 @@ def render_video(plan: dict, ass_path: Path, out_mp4: Path) -> None:
     music_files = sorted(
         p for p in music_dir.glob("*") if p.suffix.lower() in {".mp3", ".wav", ".m4a"}
     ) if music_dir.exists() else []
+
+    sfx_dir = get_asset_subdir("sfx", ("*.mp3", "*.wav", "*.m4a"))
+    sfx_files = sorted(
+        p for p in sfx_dir.glob("*") if p.suffix.lower() in {".mp3", ".wav", ".m4a"}
+    ) if sfx_dir.exists() else []
+
+    if sfx_files:
+        sfx_input_args = ["-i", str(sfx_files[0])]
+        sfx_filter_tpl = "[{idx}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=0.28,adelay=130|130,apad[sfx]"
+    else:
+        sfx_input_args = ["-f", "lavfi", "-i", "anoisesrc=color=pink:r=44100:a=0.34:d=0.18"]
+        sfx_filter_tpl = (
+            "[{idx}:a]highpass=f=280,lowpass=f=2400,"
+            "afade=t=in:st=0:d=0.05,afade=t=out:st=0.06:d=0.12,"
+            "aformat=sample_rates=44100:channel_layouts=stereo,volume=0.24,adelay=130|130,apad[sfx]"
+        )
 
     fonts_dir = get_asset_subdir("fonts", ("*.ttf", "*.otf"))
     rel_ass = ass_path.relative_to(BASE_DIR).as_posix()
@@ -1386,18 +1917,21 @@ def render_video(plan: dict, ass_path: Path, out_mp4: Path) -> None:
     )
 
     if music_files:
+        sfx_chain = sfx_filter_tpl.format(idx=3)
         subprocess.run(
             [
                 "ffmpeg", "-y",
                 "-i", str(raw_video),
                 "-i", str(full_voice),
                 "-stream_loop", "-1", "-i", str(music_files[0]),
+                *sfx_input_args,
                 "-filter_complex",
                 f"[0:v]{ass_filter}[v];"
                 f"[1:a]{voice_fx}[va];"
                 f"[2:a]highpass=f=120,lowpass=f=8500,volume=0.10[ma];"
-                f"[va][ma]amix=inputs=2:duration=first:dropout_transition=2,"
-                f"volume=1.92,alimiter=limit=0.95[a]",
+                f"{sfx_chain};"
+                f"[va][ma][sfx]amix=inputs=3:duration=first:normalize=0,"
+                f"alimiter=limit=0.95[a]",
                 "-map", "[v]", "-map", "[a]",
                 "-c:v", "libx264", "-preset", "fast", "-crf", "20",
                 "-c:a", "aac", "-b:a", "192k", "-shortest",
@@ -1407,13 +1941,19 @@ def render_video(plan: dict, ass_path: Path, out_mp4: Path) -> None:
             check=True,
         )
     else:
+        sfx_chain = sfx_filter_tpl.format(idx=2)
         subprocess.run(
             [
                 "ffmpeg", "-y",
                 "-i", str(raw_video),
                 "-i", str(full_voice),
+                *sfx_input_args,
                 "-filter_complex",
-                f"[0:v]{ass_filter}[v];[1:a]{voice_fx},alimiter=limit=0.95[a]",
+                f"[0:v]{ass_filter}[v];"
+                f"[1:a]{voice_fx}[va];"
+                f"{sfx_chain};"
+                f"[va][sfx]amix=inputs=2:duration=first:normalize=0,"
+                f"alimiter=limit=0.95[a]",
                 "-map", "[v]", "-map", "[a]",
                 "-c:v", "libx264", "-preset", "fast", "-crf", "20",
                 "-c:a", "aac", "-b:a", "192k", "-shortest",
@@ -1629,16 +2169,16 @@ async def step_generate() -> None:
     cleanup_old_transit_videos(max_age_hours=48)
     export_greenscreen_kit()
 
-    poulpy_dir = get_asset_subdir("poulpy", ("*.png", "*.jpg", "*.jpeg", "*.webp", "*.mp4", "*.webm"))
-    found_media = [
-        p.name for p in sorted(poulpy_dir.iterdir())
-        if p.is_file() and p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".mp4", ".webm", ".mov"}
-    ] if poulpy_dir.exists() else []
-    print(f"[POULPY] Médias détectés dans {poulpy_dir} -> {found_media}")
+    pose_catalog = discover_pose_catalog()
+    summary_poses = {
+        k: f"{len(v['videos'])} vidéo(s), {len(v['images'])} image(s)"
+        for k, v in pose_catalog.items()
+    }
+    print(f"[POULPY] Expressions détectées automatiquement ({len(pose_catalog)}) -> {summary_poses}")
 
     history = load_history()
     candidates = fetch_fresh_news(history)
-    chosen, plan = select_and_script_news(candidates)
+    chosen, plan = select_and_script_news(candidates, pose_catalog)
 
     segments = [s for s in plan.get("segments", []) if s.get("text")]
     if not segments:
@@ -1646,26 +2186,31 @@ async def step_generate() -> None:
     plan["segments"] = segments
 
     raw_voice_total = 0.0
+    used_bg_urls: set[str] = set()
+    visual_topic_en = plan.get("visual_topic_en", "")
 
     for i, seg in enumerate(segments):
         bg_dest = TEMP_DIR / f"bg_{i:02d}.jpg"
         generate_bg_image(
-            seg.get("bg_prompt", "3D news studio"),
+            seg.get("bg_prompt", "wide 3D news environment, no people, no text"),
             seg.get("bg_query", "news"),
+            visual_topic_en,
             plan.get("theme_color", "red_fire"),
             bg_dest,
+            used_urls=used_bg_urls,
         )
         seg["bg_path"] = bg_dest
 
-        mp3_dest = TEMP_DIR / f"voice_{i:02d}.mp3"
-        word_timings = await synthesize_segment_tts(seg["text"], mp3_dest)
-        audio_dur = probe_duration(mp3_dest)
-        seg["mp3_path"] = mp3_dest
+        wav_dest = TEMP_DIR / f"voice_{i:02d}.wav"
+        word_timings = await prepare_segment_voice(i, seg["text"], wav_dest)
+        word_timings = compact_subtitle_tokens(word_timings)
+        audio_dur = probe_duration(wav_dest)
+        seg["wav_path"] = wav_dest
         seg["word_timings"] = word_timings
         seg["audio_dur"] = audio_dur
         raw_voice_total += audio_dur
 
-    base_pauses = [0.16 if idx == 0 else 0.06 for idx in range(len(segments))]
+    base_pauses = [0.24 if idx == 0 else 0.20 for idx in range(len(segments))]
     extra_needed = max(0.0, MIN_VIDEO_DURATION_SEC - (COVER_INTRO_SEC + raw_voice_total + sum(base_pauses)))
     extra_per_seg = extra_needed / max(1, len(segments))
 
@@ -1673,12 +2218,13 @@ async def step_generate() -> None:
     cursor = COVER_INTRO_SEC
 
     for idx_seg, seg in enumerate(segments):
-        seg["final_dur"] = seg["audio_dur"] + base_pauses[idx_seg] + extra_per_seg
+        target_dur = seg["audio_dur"] + base_pauses[idx_seg] + extra_per_seg
+        seg["frames"] = max(15, math.ceil(target_dur * 30))
+        seg["final_dur"] = seg["frames"] / 30.0
+
         wt = seg["word_timings"]
         if not wt:
-            raw_words = seg["text"].split()
-            step = seg["audio_dur"] / max(1, len(raw_words))
-            wt = [{"word": w, "start": k * step, "end": (k + 1) * step} for k, w in enumerate(raw_words)]
+            wt = compact_subtitle_tokens(_estimate_word_timings(seg["text"], seg["audio_dur"]))
 
         grouped = []
         cur_grp = []
@@ -1722,13 +2268,14 @@ async def step_generate() -> None:
         plan.get("theme_color", "red_fire"),
         plan.get("cover_pose", "choque"),
         cover_out,
+        catalog=pose_catalog,
     )
 
     ass_path = OUTPUT_DIR / "subtitles.ass"
     write_ass_subtitles(ass_chunks, ass_path)
 
     final_video = OUTPUT_DIR / "final_poulpy.mp4"
-    render_video(plan, ass_path, final_video)
+    render_video(plan, ass_path, final_video, catalog=pose_catalog)
 
     caption_text = plan.get("caption_seo", chosen["title"])
     (OUTPUT_DIR / "caption.txt").write_text(caption_text, encoding="utf-8")
