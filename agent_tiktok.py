@@ -4,7 +4,6 @@ import asyncio
 import base64
 import calendar
 from collections import deque
-import difflib
 import inspect
 import io
 import json
@@ -34,15 +33,13 @@ TEMP_DIR = OUTPUT_DIR / "temp"
 GREENSCREEN_DIR = OUTPUT_DIR / "poulpy_fond_vert"
 PENDING_POST_PATH = OUTPUT_DIR / "pending_post.json"
 
-# Voix masculine conversationnelle HD identique au moteur Edge de SpinToKeep (vitesse naturelle +0%, 100% edge-tts)
-VOICE_NAME = os.getenv("POULPY_VOICE", "fr-FR-RemyMultilingualNeural")
-VOICE_FALLBACKS = ("fr-FR-RemyMultilingualNeural", "fr-FR-HenriNeural")
-VOICE_RATE_HOOK = os.getenv("POULPY_VOICE_RATE_HOOK", "+0%")
-VOICE_RATE_SIG = os.getenv("POULPY_VOICE_RATE_SIG", "+8%")
-VOICE_PITCH_SIG = os.getenv("POULPY_VOICE_PITCH_SIG", "+0Hz")
-VOICE_RATE_BODY = os.getenv("POULPY_VOICE_RATE", "+0%")
+# Voix française native nette dès la 1re syllabe (sans accent anglais sur "cyber", "budget", etc.)
+VOICE_NAME = os.getenv("POULPY_VOICE", "fr-FR-HenriNeural")
+VOICE_RATE_HOOK = os.getenv("POULPY_VOICE_RATE_HOOK", "+4%")
+VOICE_RATE_SIG = os.getenv("POULPY_VOICE_RATE_SIG", "+18%")
+VOICE_PITCH_SIG = os.getenv("POULPY_VOICE_PITCH_SIG", "+2Hz")
+VOICE_RATE_BODY = os.getenv("POULPY_VOICE_RATE", "+4%")
 VOICE_PITCH = os.getenv("POULPY_VOICE_PITCH", "+0Hz")
-STORY_ACT_MAX_SEGMENTS = int(os.getenv("POULPY_ACT_SEGMENTS", "5"))
 
 # Durée minimale ciblée à 66.5s pour rester au-dessus de 1 min 05 s (65s)
 MIN_VIDEO_DURATION_SEC = float(os.getenv("MIN_VIDEO_DURATION_SEC", "66.5"))
@@ -411,7 +408,8 @@ def select_varied_cover_pose(
     Sélectionne une expression de cover variée et pertinente :
     - Écarte les poses de mouvement/fin inadaptées en miniature fixe (salut, outro, tournoie).
     - Évite de répéter les poses des dernières vidéos publiées.
-    - Empêche le réflexe systématique 'choque' en valorisant l'émotion spécifique du sujet.
+    - Empêche le réflexe systématique 'choque' en valorisant l'émotion spécifique du sujet
+      (enquete, inquiet, colere, sceptique, idee, malin, question, blase, triste, serieux...).
     """
     cover_pool = [p for p in catalog.keys() if p not in NON_COVER_POSES] or list(catalog.keys())
     raw_cover = match_available_pose(plan.get("cover_pose", ""), catalog)
@@ -906,37 +904,36 @@ def select_and_script_news(
     sample_hook_pose = "enquete" if "enquete" in pose_catalog else sample_cover_pose
 
     script_prompt = f"""
-Génère en JSON strict le paquet de production d'une vidéo TikTok 'Poulpy t'explique' de 1 minute 08 à 1 minute 14 (~225 à 245 mots parlés au total).
+Génère en JSON strict le paquet de production d'une vidéo TikTok 'Poulpy t'explique' de 1 minute 08 à 1 minute 14 (~245 à 265 mots parlés au total, rythme dynamique sans blanc mort).
 Règles impératives :
 1. FIDÉLITÉ & ZÉRO RÉPÉTITION : utilise UNIQUEMENT les faits présents dans la source fournie (n'invente aucun chiffre). INTERDICTION de répéter deux fois la même statistique ou la même idée reformulée ailleurs dans la vidéo.
 2. ACCROCHE D'OUVERTURE LIMPIDE ("hook_question", générée EN PREMIER dans le JSON) :
    - C'est la toute première phrase entendue dans la vidéo (juste avant "Poulpy t'explique !") ET l'accroche de la description TikTok.
    - Elle doit être AUSSI CLAIRE, SIMPLE ET GRAND PUBLIC qu'un excellent titre TikTok (ex: "Pourquoi les cyberattaques explosent en fin d'année ?", "Pourquoi les billets de train augmentent encore cet hiver ?", "Comment des pirates ont ciblé Fnac, Ikea et le PSG ?").
-   - SUJET EXPLICITE OBLIGATOIRE : nomme clairement le vrai sujet concret dès les premiers mots (jamais un mot vague ou tronqué comme "une attaque" ou "cette mesure").
-   - ENJEU GLOBAL & ZÉRO ÉNIGME : pose la grande question centrale de l'actu ("Pourquoi...", "Comment...", "Qu'est-ce qui...") en 7 à 11 mots simples, sans émoji et sans écrire "Poulpy t'explique" dedans.
-3. PARLÉ 100 % HUMAIN, CONVERSATIONNEL ET FLUIDE (COMME UN AMI QUI RACONTE UNE HISTOIRE) :
-   - ATTENTION : les segments 2 à 15 vont être lus D'UNE SEULE TRAITE CONTINUE par une voix neuronale humaine. Ils doivent donc former UNE SEULE HISTOIRE FLUIDE où les phrases s'enchaînent naturellement d'un segment au suivant (PAS une liste robotique de 14 dépêches indépendantes !).
-   - Parle comme un créateur français chaleureux qui explique une actu à un ami en face de lui : vraies phrases complètes (sujet + verbe), rythme varié (alterne phrases courtes percutantes et phrases explicatives souples), tutoiement naturel ("tu", "t'imagines", "pour toi").
-   - INTERDIT : phrases télégraphiques sans verbe, ton administratif froid, jargon obscur (traduis en français simple : "piratages de sites" au lieu de "défaçages", "logiciels d'attaque" au lieu de "cadres offensifs"), et tics répétitifs (maximum 2 connecteurs du type "En fait," ou "Résultat," sur toute la vidéo).
-   - Ponctue soigneusement chaque fin de segment par un point ".", "!" ou "?" et place des virgules uniquement là où un humain reprend naturellement sa respiration.
-   - Arrondis les décimales lourdes à l'oral (ex: "près de 32 pour cent"). Écris les nombres suivis de "pour cent", "euros" ou "dollars" en toutes lettres (ex: "60 pour cent", "50 euros").
-4. PROGRESSION NARRATIVE EN 15 SEGMENTS LIÉS ENTRE EUX :
+   - SUJET EXPLICITE OBLIGATOIRE : nomme clairement le vrai sujet concret dès les premiers mots (ex: dis "les cyberattaques", jamais un mot vague ou tronqué comme "une attaque", "ce phénomène" ou "cette mesure").
+   - ENJEU GLOBAL & ZÉRO ÉNIGME : pose la grande question centrale de l'actu ("Pourquoi...", "Comment...", "Qu'est-ce qui...") en 7 à 11 mots simples, sans émoji et sans écrire "Poulpy t'explique" dedans. INTERDICTION de démarrer par une sous-statistique abstraite ou une expression floue/calquée de l'anglais (ex: INTERDIT d'écrire "le coût d'une attaque chute à deux chiffres"). N'importe qui doit comprendre le sujet en 1 seconde sans contexte.
+3. VULGARISATION GRAND PUBLIC & FLUIDITÉ ORALE :
+   - Traduis systématiquement le jargon technique ou les anglicismes de l'article en français courant immédiat (ex: dis "piratages de sites" au lieu de "défaçages", "logiciels d'attaque" au lieu de "cadres offensifs", "experts en cybersécurité" au lieu d'acronymes obscurs).
+   - Français naturel irréprochable, tutoiement ("tu"), maximum 2 connecteurs parlés sur toute la vidéo.
+   - Arrondis les décimales lourdes à l'oral (ex: "près de 32 pour cent"). Écris les nombres en chiffres suivis de "pour cent", "euros" ou "dollars" en toutes lettres (ex: "60 pour cent", "50 euros").
+4. PROGRESSION NARRATIVE EN 15 SEGMENTS :
    - Segment 1 : reprend EXACTEMENT "hook_question" suivi de " Poulpy t'explique !"
-   - Acte 1 — Segments 2 à 5 (~15 à 18 mots par segment) : raconte concrètement ce qui vient de se passer (qui, quoi, où, quand) comme le début d'une histoire vivante.
-   - Acte 2 — Segments 6 à 10 (~15 à 18 mots par segment) : explique simplement les coulisses, la cause précise et le fonctionnement sans aucun jargon.
-   - Acte 3 — Segments 11 à 14 (~15 à 18 mots par segment) : donne le chiffre ou l'exemple le plus parlant et explique ce que ça change concrètement dans notre quotidien.
-   - Segment 15 (~13 à 16 mots) : question simple, chaleureuse et proche du quotidien des gens pour donner envie de partager son avis en commentaire.
+   - Segments 2 à 4 (~17 à 19 mots par segment) : ce qui vient de se passer concrètement (qui, quoi, où, quand).
+   - Segments 5 à 9 (~17 à 19 mots par segment) : comment ça marche, la cause précise et le contexte expliqués simplement sans jargon.
+   - Segments 10 à 12 (~17 à 19 mots par segment) : les chiffres clés (cités une seule fois), exemples concrets ou coulisses.
+   - Segments 13 à 14 (~17 à 19 mots par segment) : ce que ça change concrètement pour nous au quotidien.
+   - Segment 15 (~13 à 16 mots) : question simple, directe et proche du quotidien des gens pour donner envie de répondre en commentaire (ex: "Et toi, tu as déjà été ciblé par une arnaque ou un piratage ? Dis-le en commentaire !").
 5. "cover_title" : 2 ou 3 mots COURTS EN FRANÇAIS et EN MAJUSCULES sans émoji (ex: "ALERTE CYBER", "PRIX DU TRAIN", "KILAUEA EN FEU").
 6. "theme_color" : une valeur parmi ["red_fire", "emerald_green", "neon_purple", "steel_blue"].
 7. "visual_topic_en" : le sujet visuel concret global de la vidéo en 2 ou 3 mots anglais physiques (ex: "server room datacenter", "high speed train").
 8. VARIÉTÉ & COHÉRENCE DES POSES ("cover_pose" et chaque "pose" de segment, exactement parmi {poses_json_list}) :
 {pose_rules_block}
-   - Pour "cover_pose" : INTERDICTION de mettre systématiquement "choque" (et n'utilise ni "salut", ni "outro", ni "tournoie" en cover). Choisis l'expression la plus parlante selon l'angle du sujet.
+   - Pour "cover_pose" : INTERDICTION de mettre systématiquement "choque" (et n'utilise ni "salut", ni "outro", ni "tournoie" en cover). Choisis l'expression du visage la plus parlante selon l'angle précis du sujet (ex: "enquete" pour un décryptage/mystère, "inquiet" pour un risque, "colere" ou "blase" pour une hausse/arnaque, "sceptique" pour un doute, "idee" ou "malin" pour une innovation/astuce, "triste" pour une perte, "question" pour un débat).
    - Exploite toute la palette d'expressions sur les 15 segments : ne mets jamais deux fois la même pose d'affilée et évite de réutiliser une pose plus de 2 fois dans la vidéo.
 9. "highlight_word" : 1 mot fort présent exactement dans "text" du segment à mettre en valeur.
-10. "topic_emoji" : 1 seul émoji visuel concret et varié illustrant précisément l'idée ou l'objet du segment (change d'émoji à chaque segment).
-11. "bg_prompt" : décor grand angle en anglais (10 à 14 mots) différent à chaque segment, lié au sujet, SANS aucun humain ni silhouette, SANS texte ni poulpe.
-12. "bg_query" : 2 ou 3 mots anglais simples d'OBJETS, LIEUX OU ACTIONS PHYSIQUES CONCRETS idéaux pour chercher une vidéo stock B-roll sur Pixabay (ex: "server room", "high speed train", "supermarket checkout" — JAMAIS de mots abstraits).
+10. "topic_emoji" : 1 seul émoji visuel concret et varié illustrant précisément l'idée ou l'objet du segment (ex: "💻", "🔒", "💶", "🚄", "⚡", "📈", "🌧️", "🛒", "🔬" — change d'émoji à chaque segment).
+11. "bg_prompt" : décor grand angle en anglais (10 à 14 mots) différent à chaque segment, lié au sujet, SANS aucun humain ni silhouette, SANS texte ni poulpe (ex: "wide shot of glowing server racks inside dark modern datacenter, blue neon, no people, no text").
+12. "bg_query" : 2 ou 3 mots anglais simples d'OBJETS, LIEUX OU ACTIONS PHYSIQUES CONCRETS idéaux pour chercher une vidéo stock B-roll sur Pixabay (ex: "server room", "high speed train", "supermarket checkout", "volcano lava" — JAMAIS de mots abstraits comme "vulnerability", "protection", "dynamic" ou "question").
 
 Format JSON attendu :
 {{
@@ -961,7 +958,7 @@ Format JSON attendu :
     plan = ask_groq_json(
         client=client,
         candidate_models=candidate_models,
-        temperature=0.45,
+        temperature=0.42,
         max_output_tokens=3600,
         min_needed_tokens=950,
         system_prompt=script_prompt,
@@ -972,14 +969,14 @@ Format JSON attendu :
     total_words = sum(len(s.get("text", "").split()) for s in plan.get("segments", []))
     print(f"[SCRIPT] Premier jet : {len(plan.get('segments', []))} segments, {total_words} mots. Hook : {plan.get('hook_question')}")
 
-    if total_words < 208 or len(plan.get("segments", [])) < 13:
+    if total_words < 228 or len(plan.get("segments", [])) < 13:
         saved_hook = plan.get("hook_question", "")
-        print("[SCRIPT] Texte un peu court pour >1m05s à vitesse naturelle, enrichissement via Groq...")
+        print("[SCRIPT] Texte un peu court pour >1m05s sans temps mort, enrichissement automatique via Groq...")
         try:
             plan = ask_groq_json(
                 client=client,
                 candidate_models=candidate_models,
-                temperature=0.45,
+                temperature=0.42,
                 max_output_tokens=3800,
                 min_needed_tokens=1000,
                 system_prompt=script_prompt,
@@ -988,8 +985,8 @@ Format JSON attendu :
                     f"Ton premier jet faisait seulement {total_words} mots. "
                     f"Conserve exactement cette accroche limpide pour hook_question : \"{saved_hook}\" "
                     f"(et Segment 1 = \"{saved_hook} Poulpy t'explique !\"), "
-                    f"mais développe les segments 2 à 15 comme une histoire parlée fluide et naturelle "
-                    f"avec des détails concrets supplémentaires de l'article pour atteindre environ 230 à 245 mots sur 15 segments."
+                    f"mais développe les segments 2 à 15 avec des détails concrets supplémentaires de l'article "
+                    f"en français simple sans jargon pour atteindre environ 250 à 265 mots sur 15 segments."
                 ),
             )
             if saved_hook and not plan.get("hook_question"):
@@ -1379,7 +1376,6 @@ def acquire_segment_background(
     img_path = generate_bg_image(prompt, bg_query, visual_topic_en, theme_color, jpg_dest, used_ids=used_ids)
     return {"path": img_path, "is_video": False, "cover_path": img_path}
 
-
 def resolve_font(size: int) -> ImageFont.FreeTypeFont:
     fonts_dir = get_asset_subdir("fonts", ("*.ttf", "*.otf"))
     candidates = [
@@ -1736,6 +1732,10 @@ def extract_clean_video_sprite(
     box_size: int = 960,
     max_inner: int = 925,
 ) -> Path:
+    """
+    Extrait et détoure à pleine résolution native la 1re frame d'une vidéo .mp4 avant recadrage
+    sur la boîte englobante, afin que les poses uniquement en .mp4 aient la même taille en cover que les .png.
+    """
     cached = TEMP_DIR / f"vsprite_{box_size}_{max_inner}_{video_path.stem}.png"
     if cached.exists():
         return cached
@@ -2101,6 +2101,7 @@ def prepare_keyed_fx_overlay(video_path: Path, target_box: int = SIG_FX_SCALE) -
         pending_empty = 0
         active_frames = 0
 
+        # Frame 0 transparente : garantit une invisibilité totale avant l'instant exact de "Poulpy t'explique !"
         enc_proc.stdin.write(blank_bytes)
 
         while True:
@@ -2138,6 +2139,7 @@ def prepare_keyed_fx_overlay(video_path: Path, target_box: int = SIG_FX_SCALE) -
             enc_proc.stdin.write(rgba_img.tobytes())
             active_frames += 1
 
+        # Frame finale transparente : garantit une disparition nette après l'éclat final
         enc_proc.stdin.write(blank_bytes)
         enc_proc.stdin.close()
         dec_proc.wait(timeout=30)
@@ -2414,60 +2416,49 @@ def build_cover(
 
 
 def sanitize_spoken_french(text: str) -> str:
-    """
-    Adapte uniquement la chaîne envoyée au synthétiseur vocal (RemyMultilingualNeural)
-    pour garantir une prononciation 100 % française fluide (sans accent anglais sur 'cyber',
-    'hacker', 'bug', 'wifi' et sans lire 'IA' comme 'y a'), tout en laissant le texte affiché intact.
-    """
-    spoken = str(text or "")
-    spoken = re.sub(r"\bpoulpy\b", "Poulpi", spoken, flags=re.IGNORECASE)
+    """Nettoie le texte envoyé au moteur TTS pour une prononciation française naturelle."""
+    spoken = re.sub(r"\bpoulpy\b", "Poulpi", text, flags=re.IGNORECASE)
     spoken = re.sub(r"\b([lLdD]['’])IA\b", r"\1I.A.", spoken)
     spoken = re.sub(r"\bIA\b", "I.A.", spoken)
-
-    # Phonétique française naturelle pour les termes tech/internationaux sur voix multilingue
-    phonetic_rules = (
-        (r"\bcyberattaques\b", "sibèr-attaques"),
-        (r"\bcyberattaque\b", "sibèr-attaque"),
-        (r"\bcybersécurité\b", "sibèr-sécurité"),
-        (r"\bcybersecurite\b", "sibèr-sécurité"),
-        (r"\bcybercriminalité\b", "sibèr-criminalité"),
-        (r"\bcybercriminels\b", "sibèr-criminels"),
-        (r"\bcybercriminel\b", "sibèr-criminel"),
-        (r"\bcyber\b", "sibèr"),
-        (r"\bhackers\b", "hackeurs"),
-        (r"\bhacker\b", "hackeur"),
-        (r"\bbugs\b", "beugs"),
-        (r"\bbug\b", "beug"),
-        (r"\bwi-fi\b", "ouifi"),
-        (r"\bwifi\b", "ouifi"),
-        (r"(\d)\s*%", r"\1 pour cent"),
-        (r"(\d)\s*€", r"\1 euros"),
-        (r"(\d)\s*\$", r"\1 dollars"),
-    )
-    for pat, rep in phonetic_rules:
-        spoken = re.sub(pat, rep, spoken, flags=re.IGNORECASE)
     return spoken
 
 
-def extract_norm_subtokens(text: str) -> list[str]:
-    """Extrait les sous-jetons alphanumériques normalisés sans accent pour l'alignement exact mot-à-mot."""
-    decomposed = unicodedata.normalize("NFKD", (text or "").lower())
-    ascii_str = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
-    return re.findall(r"[a-z0-9]+", ascii_str)
-
-
 def _restore_display_punctuation(raw_words: list[dict], display_text: str) -> list[dict]:
-    """Réinjecte la ponctuation et l'orthographe d'affichage exactes sur une phrase courte (Hook)."""
+    """Réinjecte la ponctuation et l'orthographe d'affichage exactes ('Poulpy', 'IA', virgules) sur les tokens TTS."""
     if not raw_words:
         return []
 
-    normalized_display = re.sub(r"\s+([?!;:])", r"\1", display_text)
-    disp_tokens = [t for t in normalized_display.split() if t.strip()]
-    if not disp_tokens:
-        return []
+    merged: list[dict] = []
+    for item in raw_words:
+        w = item["word"].strip()
+        if not w:
+            continue
+        if merged and w.upper() in {"A", "A."} and re.sub(r"[^A-Za-zÀ-ÿ'’]", "", merged[-1]["word"]).upper() in {"I", "L'I", "L’I", "D'I", "D’I"}:
+            prefix = re.sub(r"[iI]\.?$", "", merged[-1]["word"])
+            merged[-1]["word"] = f"{prefix}IA"
+            merged[-1]["end"] = item["end"]
+            continue
+        w = re.sub(r"\bI\.?A\.?\b", "IA", w)
+        if w.lower().rstrip(".,!?;:") == "poulpi":
+            w = "Poulpy"
+        merged.append({"word": w, "start": item["start"], "end": item["end"]})
 
-    aligned_per_seg = align_act_words_to_segments([normalized_display], raw_words)
-    return aligned_per_seg[0] if aligned_per_seg else []
+    normalized_display = re.sub(r"\s+([?!;:])", r"\1", display_text)
+    orig_tokens = [t for t in normalized_display.split() if t.strip()]
+    o_idx = 0
+    for item in merged:
+        clean_w = re.sub(r"\W+", "", item["word"].lower())
+        if not clean_w:
+            continue
+        for look in range(o_idx, min(len(orig_tokens), o_idx + 4)):
+            orig_tok = orig_tokens[look]
+            clean_o = re.sub(r"\W+", "", orig_tok.lower())
+            if clean_o == clean_w or (clean_w == "poulpy" and clean_o == "poulpy"):
+                item["word"] = orig_tok
+                o_idx = look + 1
+                break
+
+    return merged
 
 
 def _estimate_word_timings(text: str, duration: float, pre_pad: float = 0.02) -> list[dict]:
@@ -2493,71 +2484,38 @@ async def _raw_edge_tts(
     rate: str,
     pitch: str = VOICE_PITCH,
 ) -> list[dict]:
-    voice_candidates = [VOICE_NAME] + [v for v in VOICE_FALLBACKS if v != VOICE_NAME]
-    has_boundary = "boundary" in inspect.signature(edge_tts.Communicate.__init__).parameters
-    last_exc: Exception | None = None
+    kwargs = {"text": spoken_input, "voice": VOICE_NAME, "rate": rate, "pitch": pitch}
+    if "boundary" in inspect.signature(edge_tts.Communicate.__init__).parameters:
+        kwargs["boundary"] = "WordBoundary"
 
-    for v_name in voice_candidates:
-        kwargs = {"text": spoken_input, "voice": v_name, "rate": rate, "pitch": pitch}
-        if has_boundary:
-            kwargs["boundary"] = "WordBoundary"
+    for attempt in range(1, 3):
+        try:
+            communicate = edge_tts.Communicate(**kwargs)
+            words = []
+            audio_bytes = bytearray()
 
-        for attempt in range(1, 3):
-            try:
-                communicate = edge_tts.Communicate(**kwargs)
-                words = []
-                audio_bytes = bytearray()
+            async for chunk in communicate.stream():
+                ctype = chunk.get("type")
+                if ctype == "audio":
+                    audio_bytes.extend(chunk["data"])
+                elif ctype == "WordBoundary":
+                    start_s = chunk["offset"] / 10_000_000.0
+                    dur_s = max(0.06, chunk["duration"] / 10_000_000.0)
+                    w_txt = chunk["text"].strip()
+                    if not w_txt:
+                        continue
+                    words.append({"word": w_txt, "start": start_s, "end": start_s + dur_s})
 
-                async for chunk in communicate.stream():
-                    ctype = chunk.get("type")
-                    if ctype == "audio":
-                        audio_bytes.extend(chunk["data"])
-                    elif ctype == "WordBoundary":
-                        start_s = chunk["offset"] / 10_000_000.0
-                        dur_s = max(0.05, chunk["duration"] / 10_000_000.0)
-                        w_txt = chunk["text"].strip()
-                        if not w_txt:
-                            continue
-                        words.append({"word": w_txt, "start": start_s, "end": start_s + dur_s})
+            if audio_bytes:
+                mp3_path.write_bytes(bytes(audio_bytes))
+                return words
+        except Exception as exc:
+            if attempt == 2:
+                raise
+            print(f"[TTS] Nouvel essai audio ({exc})")
+            await asyncio.sleep(1.5)
 
-                if audio_bytes:
-                    mp3_path.write_bytes(bytes(audio_bytes))
-                    return words
-            except Exception as exc:
-                last_exc = exc
-                print(f"[TTS] Essai {attempt}/2 sur {v_name} échoué ({exc})")
-                await asyncio.sleep(1.2)
-
-    raise RuntimeError(f"Échec de génération audio edge-tts ({last_exc}).")
-
-
-def _try_groq_whisper_word_timings(wav_path: Path) -> list[dict]:
-    """Filet de secours acoustique gratuit via Groq Whisper si WordBoundary venait à manquer."""
-    api_key = os.getenv("GROQ_API_KEY", "").strip()
-    if not api_key or not wav_path.exists():
-        return []
-    try:
-        client = Groq(api_key=api_key)
-        with open(wav_path, "rb") as fh:
-            tr = client.audio.transcriptions.create(
-                file=(wav_path.name, fh.read()),
-                model="whisper-large-v3-turbo",
-                language="fr",
-                response_format="verbose_json",
-                timestamp_granularities=["word"],
-            )
-        raw_words = getattr(tr, "words", None) or (tr.get("words") if isinstance(tr, dict) else None) or []
-        out = []
-        for item in raw_words:
-            w = (item.get("word") if isinstance(item, dict) else getattr(item, "word", "")) or ""
-            s = float((item.get("start") if isinstance(item, dict) else getattr(item, "start", 0.0)) or 0.0)
-            e = float((item.get("end") if isinstance(item, dict) else getattr(item, "end", s + 0.08)) or (s + 0.08))
-            if w.strip():
-                out.append({"word": w.strip(), "start": s, "end": max(s + 0.04, e)})
-        return out
-    except Exception as exc:
-        print(f"[WHISPER ALIGN] Info secours ignoré ({exc})")
-        return []
+    raise RuntimeError("Échec de génération audio edge-tts.")
 
 
 def _compute_stereo_window_peaks(samples: array.array, sr: int, win_sec: float = 0.010) -> tuple[list[int], int]:
@@ -2646,17 +2604,17 @@ def _strip_carrier_prefix_pcm(carrier_wav: Path, stripped_wav: Path) -> float:
     return 0.0
 
 
-def trim_wav_outer_silence_and_scale_words(
+def trim_and_align_wav(
     in_wav: Path,
     out_wav: Path,
-    raw_words: list[dict],
-    pre_pad_s: float = 0.025,
-    post_pad_s: float = 0.035,
-) -> tuple[list[dict], list[int], float]:
+    words: list[dict],
+    display_text: str,
+    pre_pad_s: float = 0.020,
+    post_pad_s: float = 0.028,
+) -> list[dict]:
     """
-    Rogne UNIQUEMENT le silence mort extérieur (début et fin du fichier TTS) tout en gardant
-    100 % des respirations humaines internes intactes, puis recale linéairement les timestamps
-    WordBoundary sur le vrai début et la vraie fin acoustiques du signal PCM.
+    Rogne les silences morts de début/fin ajoutés par edge-tts ET recale chaque mot
+    sur l'enveloppe acoustique PCM réelle (attaque, pauses de virgules et fin de parole).
     """
     with wave.open(str(in_wav), "rb") as wf:
         sr = wf.getframerate()
@@ -2667,14 +2625,15 @@ def trim_wav_outer_silence_and_scale_words(
     total_frames = len(samples) // 2
     if total_frames == 0:
         shutil.copy2(in_wav, out_wav)
-        return [], [], 0.4
+        return _estimate_word_timings(display_text, 0.4)
 
     peaks, _ = _compute_stereo_window_peaks(samples, sr, win_sec=0.010)
     sorted_p = sorted(peaks)
     p95 = sorted_p[int(0.95 * (len(sorted_p) - 1))] if sorted_p else 0
+
     if p95 < 250:
         shutil.copy2(in_wav, out_wav)
-        return raw_words, peaks, total_frames / float(sr)
+        return _estimate_word_timings(display_text, total_frames / float(sr))
 
     onset_thr = max(360, int(p95 * 0.065))
     offset_thr = max(300, int(p95 * 0.045))
@@ -2701,165 +2660,73 @@ def trim_wav_outer_silence_and_scale_words(
     end_frame = int(round(cut_end_s * sr))
     trimmed_dur = _write_sliced_stereo_wav(samples, sr, start_frame, end_frame, out_wav)
 
-    trim_peaks = peaks[max(0, int(cut_start_s / 0.010)) : min(n_w, int(math.ceil(cut_end_s / 0.010)))]
     new_speech_start = max(0.0, speech_start_s - cut_start_s)
     new_speech_end = max(new_speech_start + 0.06, min(trimmed_dur, speech_end_s - cut_start_s))
 
-    words_src = raw_words if raw_words else _try_groq_whisper_word_timings(out_wav)
-    if not words_src:
-        return [], trim_peaks, trimmed_dur
+    clean_words = _restore_display_punctuation(words, display_text)
+    if not clean_words:
+        return _estimate_word_timings(display_text, trimmed_dur, pre_pad=new_speech_start)
 
-    wb_0 = words_src[0]["start"]
-    wb_1 = max(wb_0 + 0.06, words_src[-1]["end"])
+    wb_0 = clean_words[0]["start"]
+    wb_1 = max(wb_0 + 0.06, clean_words[-1]["end"])
     scale = (new_speech_end - new_speech_start) / (wb_1 - wb_0)
-    scale = max(0.85, min(1.18, scale))
+    scale = max(0.80, min(1.25, scale))
 
-    scaled_words: list[dict] = []
-    for w in words_src:
+    aligned: list[dict] = []
+    for w in clean_words:
         s = new_speech_start + (w["start"] - wb_0) * scale
         e = new_speech_start + (w["end"] - wb_0) * scale
         s = max(0.0, min(trimmed_dur - 0.04, s))
         e = max(s + 0.045, min(trimmed_dur, e))
-        scaled_words.append({"word": w["word"], "start": s, "end": e})
+        aligned.append({"word": w["word"], "start": s, "end": e})
 
-    scaled_words[0]["start"] = new_speech_start
-    scaled_words[-1]["end"] = max(scaled_words[-1]["start"] + 0.05, new_speech_end)
-    return scaled_words, trim_peaks, trimmed_dur
-
-
-def align_act_words_to_segments(
-    segment_texts: list[str],
-    emitted_words: list[dict],
-    total_dur: float = 1.0,
-) -> list[list[dict]]:
-    """
-    Aligne par programmation dynamique (SequenceMatcher sur sous-jetons normalisés) tous les mots
-    d'un paragraphe continu (Acte de 4-5 segments) sur les timestamps vocaux réels, en conservant
-    à 100 % l'orthographe et la ponctuation d'affichage originales ('cyberattaques', 'l'IA', '60%').
-    """
-    expected_entries: list[dict] = []
-    for seg_local_idx, raw_seg_txt in enumerate(segment_texts):
-        norm_disp = re.sub(r"\s+([?!;:])", r"\1", (raw_seg_txt or "").strip())
-        tokens = [t for t in norm_disp.split() if t.strip()]
-        for tok in tokens:
-            spoken_tok = sanitize_spoken_french(tok)
-            sub_keys = extract_norm_subtokens(spoken_tok)
-            if not sub_keys:
-                if expected_entries and expected_entries[-1]["seg_local_idx"] == seg_local_idx:
-                    expected_entries[-1]["disp_word"] += tok
-                continue
-            expected_entries.append({
-                "seg_local_idx": seg_local_idx,
-                "disp_word": tok,
-                "sub_keys": sub_keys,
-                "start": None,
-                "end": None,
-            })
-
-    n_segs = len(segment_texts)
-    if not expected_entries:
-        return [[] for _ in range(n_segs)]
-
-    if not emitted_words:
-        full_est = _estimate_word_timings(" ".join(segment_texts), total_dur)
-        per_seg: list[list[dict]] = [[] for _ in range(n_segs)]
-        for idx_e, entry in enumerate(expected_entries):
-            est_w = full_est[min(idx_e, len(full_est) - 1)] if full_est else {"start": 0.0, "end": 0.2}
-            per_seg[entry["seg_local_idx"]].append({
-                "word": entry["disp_word"],
-                "start": est_w["start"],
-                "end": est_w["end"],
-            })
-        return per_seg
-
-    flat_exp: list[tuple[int, str]] = []
-    for exp_idx, entry in enumerate(expected_entries):
-        for sk in entry["sub_keys"]:
-            flat_exp.append((exp_idx, sk))
-
-    flat_emit: list[tuple[int, str]] = []
-    for emit_idx, wb in enumerate(emitted_words):
-        for sk in extract_norm_subtokens(wb["word"]):
-            flat_emit.append((emit_idx, sk))
-
-    matcher = difflib.SequenceMatcher(
-        None,
-        [x[1] for x in flat_exp],
-        [x[1] for x in flat_emit],
-        autojunk=False,
-    )
-
-    for block in matcher.get_matching_blocks():
-        for offset in range(block.size):
-            exp_idx = flat_exp[block.a + offset][0]
-            emit_idx = flat_emit[block.b + offset][0]
-            wb = emitted_words[emit_idx]
-            entry = expected_entries[exp_idx]
-            entry["start"] = wb["start"] if entry["start"] is None else min(entry["start"], wb["start"])
-            entry["end"] = wb["end"] if entry["end"] is None else max(entry["end"], wb["end"])
-
-    # Interpolation fluide si un jeton isolé n'a pas eu de correspondance directe
-    n_exp = len(expected_entries)
-    idx_e = 0
-    while idx_e < n_exp:
-        if expected_entries[idx_e]["start"] is not None:
-            idx_e += 1
+    trim_peaks = peaks[max(0, int(cut_start_s / 0.010)) : min(n_w, int(math.ceil(cut_end_s / 0.010)))]
+    n_tp = len(trim_peaks)
+    for k in range(1, len(aligned)):
+        prev_w = aligned[k - 1]
+        cur_w = aligned[k]
+        has_punct = bool(re.search(r"[,.;:?!…]$", prev_w["word"]))
+        if not has_punct and (cur_w["start"] - prev_w["end"]) < 0.075:
             continue
-        gap_start = idx_e
-        while idx_e < n_exp and expected_entries[idx_e]["start"] is None:
-            idx_e += 1
-        gap_end = idx_e
 
-        t0 = expected_entries[gap_start - 1]["end"] if gap_start > 0 else emitted_words[0]["start"]
-        t1 = expected_entries[gap_end]["start"] if gap_end < n_exp else emitted_words[-1]["end"]
-        if t1 <= t0:
-            t1 = t0 + 0.08 * (gap_end - gap_start)
-        step = (t1 - t0) / max(1, gap_end - gap_start)
-        for k in range(gap_start, gap_end):
-            s_val = t0 + (k - gap_start) * step
-            expected_entries[k]["start"] = s_val
-            expected_entries[k]["end"] = max(s_val + 0.045, s_val + step)
+        center_win = int(round(cur_w["start"] / 0.010))
+        lo = max(2, center_win - 18)
+        hi = min(n_tp - 2, center_win + 18)
 
-    per_seg_out: list[list[dict]] = [[] for _ in range(n_segs)]
-    for entry in expected_entries:
-        per_seg_out[entry["seg_local_idx"]].append({
-            "word": entry["disp_word"],
-            "start": float(entry["start"]),
-            "end": float(max(entry["start"] + 0.045, entry["end"])),
-        })
-    return per_seg_out
+        best_onset_win = None
+        sil_end_win = None
+        sil_start_candidate = lo
+        run_sil = 0
+        for idx_w in range(lo, hi):
+            if trim_peaks[idx_w] < offset_thr:
+                if run_sil == 0:
+                    sil_start_candidate = idx_w
+                run_sil += 1
+            else:
+                if run_sil >= 4 and trim_peaks[idx_w] >= onset_thr:
+                    best_onset_win = idx_w
+                    sil_end_win = sil_start_candidate
+                    break
+                run_sil = 0
 
+        if best_onset_win is not None:
+            snapped_s = best_onset_win * 0.010
+            if abs(snapped_s - cur_w["start"]) <= 0.20:
+                delta = snapped_s - cur_w["start"]
+                cur_w["start"] = snapped_s
+                cur_w["end"] = max(snapped_s + 0.045, min(trimmed_dur, cur_w["end"] + delta * 0.5))
+                if sil_end_win is not None:
+                    prev_w["end"] = min(prev_w["end"], max(prev_w["start"] + 0.045, sil_end_win * 0.010))
 
-def snap_pause_to_pcm_valley(
-    trim_peaks: list[int],
-    win_start_s: float,
-    win_end_s: float,
-) -> float:
-    """Trouve le point de respiration le plus calme (vallée PCM 10 ms) entre deux phrases d'un même Acte."""
-    mid_s = 0.5 * (win_start_s + win_end_s)
-    if not trim_peaks or win_end_s <= win_start_s:
-        return max(0.0, mid_s)
-
-    lo_w = max(0, int(math.floor((win_start_s - 0.04) / 0.010)))
-    hi_w = min(len(trim_peaks) - 1, int(math.ceil((win_end_s + 0.04) / 0.010)))
-    if hi_w <= lo_w:
-        return max(0.0, mid_s)
-
-    # Moyenne glissante sur 30 ms pour viser le coeur de la respiration
-    best_w = int(round(mid_s / 0.010))
-    best_val = 10**9
-    for w in range(lo_w, hi_w + 1):
-        w0 = max(0, w - 1)
-        w1 = min(len(trim_peaks), w + 2)
-        avg_pk = sum(trim_peaks[w0:w1]) / max(1, w1 - w0)
-        if avg_pk < best_val:
-            best_val = avg_pk
-            best_w = w
-    return max(0.0, best_w * 0.010)
+    aligned[0]["start"] = new_speech_start
+    aligned[-1]["end"] = max(aligned[-1]["start"] + 0.05, new_speech_end)
+    return aligned
 
 
 def _is_first_word_weak(wav_path: Path, words: list[dict]) -> bool:
-    """Vérifie si le premier mot est étouffé par rapport au reste de la prise."""
+    """Vérifie si le premier mot est étouffé par rapport au reste de la phrase (ratio d'énergie relatif)."""
+    if not words:
+        return False
     try:
         with wave.open(str(wav_path), "rb") as wf:
             sr = wf.getframerate()
@@ -2872,28 +2739,25 @@ def _is_first_word_weak(wav_path: Path, words: list[dict]) -> bool:
         p90 = sorted(peaks)[int(0.90 * (len(peaks) - 1))]
         if p90 < 500:
             return False
-        w0_end = words[0]["end"] if words else 0.25
-        first_span_wins = max(14, min(len(peaks), int((w0_end + 0.12) / 0.010)))
+        first_span_wins = max(14, min(len(peaks), int((words[0]["end"] + 0.12) / 0.010)))
         first_pk = max(peaks[:first_span_wins], default=0)
         return first_pk < int(p90 * 0.26)
     except Exception:
         return False
 
 
-async def synthesize_continuous_take_wav(
-    spoken_text: str,
+async def synthesize_clean_wav(
+    display_text: str,
     out_wav: Path,
     rate: str,
     pitch: str = VOICE_PITCH,
     force_carrier: bool = False,
-    pre_pad_s: float = 0.025,
-    post_pad_s: float = 0.035,
-) -> tuple[list[dict], list[int], float]:
+) -> list[dict]:
     """
-    Synthétise une prise vocale continue (Hook ou Acte narratif multi-phrases complet) à vitesse
-    naturelle, sécurise l'attaque de la 1re syllabe par amorce vocodeur, et conserve toutes les
-    respirations naturelles internes.
+    Synthétise, vérifie la netteté d'attaque du 1er mot, rogne les silences morts PCM
+    et retourne les timestamps de mots alignés sur le signal audio réel.
     """
+    spoken_input = sanitize_spoken_french(display_text)
     raw_mp3 = out_wav.with_suffix(".raw.mp3")
     raw_wav = out_wav.with_suffix(".raw.wav")
 
@@ -2901,7 +2765,7 @@ async def synthesize_continuous_take_wav(
     words: list[dict] = []
 
     if not use_carrier:
-        words = await _raw_edge_tts(spoken_text, raw_mp3, rate=rate, pitch=pitch)
+        words = await _raw_edge_tts(spoken_input, raw_mp3, rate=rate, pitch=pitch)
         subprocess.run(
             [
                 "ffmpeg", "-y", "-v", "error", "-i", str(raw_mp3),
@@ -2912,13 +2776,13 @@ async def synthesize_continuous_take_wav(
         )
         raw_mp3.unlink(missing_ok=True)
         if _is_first_word_weak(raw_wav, words):
-            print(f"[TTS] Attaque douce détectée sur '{spoken_text[:34]}...', réchauffage vocodeur...")
+            print(f"[TTS] Attaque faible détectée sur '{display_text[:34]}...', régénération avec amorce vocodeur...")
             use_carrier = True
 
     if use_carrier:
         carrier_mp3 = out_wav.with_suffix(".carrier.mp3")
         carrier_wav = out_wav.with_suffix(".carrier.wav")
-        c_words = await _raw_edge_tts(f"Ok. {spoken_text}", carrier_mp3, rate=rate, pitch=pitch)
+        c_words = await _raw_edge_tts(f"Ok. {spoken_input}", carrier_mp3, rate=rate, pitch=pitch)
         subprocess.run(
             [
                 "ffmpeg", "-y", "-v", "error", "-i", str(carrier_mp3),
@@ -2947,88 +2811,86 @@ async def synthesize_continuous_take_wav(
         elif not raw_wav.exists():
             raise RuntimeError("Échec de découpe PCM du mot-amorce.")
 
-    scaled_words, trim_peaks, trimmed_dur = trim_wav_outer_silence_and_scale_words(
-        raw_wav,
-        out_wav,
-        words,
-        pre_pad_s=pre_pad_s,
-        post_pad_s=post_pad_s,
-    )
+    aligned_words = trim_and_align_wav(raw_wav, out_wav, words, display_text=display_text)
     raw_wav.unlink(missing_ok=True)
-    return scaled_words, trim_peaks, trimmed_dur
+    return aligned_words
 
 
-async def prepare_hook_segment_voice(text: str, wav_dest: Path) -> list[dict]:
-    """Prépare l'audio du Segment 1 : question à vitesse naturelle (+0%) + micro-pause 0.12s + 'Poulpy t'explique !'."""
-    m = re.match(r"^(.*?)\s*(poulpy\s+t['’]explique\s*[!?.]*)\s*$", text.strip(), flags=re.IGNORECASE)
-    if m and m.group(1).strip():
-        hook_disp = m.group(1).strip()
-        if hook_disp[-1] not in ".?!:…":
-            hook_disp += " ?"
+async def prepare_segment_voice(seg_idx: int, text: str, wav_dest: Path) -> list[dict]:
+    """
+    Assemble l'audio PCM 44.1 kHz d'un segment sans temps mort parasite :
+    - Segment 1 : attaque dès 0.06s (avec mot-amorce forcé pour une 1re syllabe limpide)
+      + micro-pause de 0.12s + 'Poulpy t'explique !' rapide (+18%).
+    - Segments suivants : attaque directe à 0.04s.
+    """
+    if seg_idx == 0:
+        m = re.match(r"^(.*?)\s*(poulpy\s+t['’]explique\s*[!?.]*)\s*$", text.strip(), flags=re.IGNORECASE)
+        if m and m.group(1).strip():
+            hook_txt = m.group(1).strip()
+            if hook_txt[-1] not in ".?!:…":
+                hook_txt += " ?"
 
-        hook_wav = TEMP_DIR / "seg0_hook.wav"
-        sig_wav = TEMP_DIR / "seg0_sig.wav"
+            hook_wav = TEMP_DIR / "seg0_hook.wav"
+            sig_wav = TEMP_DIR / "seg0_sig.wav"
 
-        raw_w_hook, _, dur_hook = await synthesize_continuous_take_wav(
-            sanitize_spoken_french(hook_disp),
-            hook_wav,
-            rate=VOICE_RATE_HOOK,
-            force_carrier=True,
-        )
-        w_hook = _restore_display_punctuation(raw_w_hook, hook_disp) or _estimate_word_timings(hook_disp, dur_hook)
+            w_hook = await synthesize_clean_wav(
+                hook_txt,
+                hook_wav,
+                rate=VOICE_RATE_HOOK,
+                force_carrier=True,
+            )
+            dur_hook = probe_duration(hook_wav)
 
-        sig_disp = "Poulpy t'explique !"
-        raw_w_sig, _, dur_sig = await synthesize_continuous_take_wav(
-            sanitize_spoken_french(sig_disp),
-            sig_wav,
-            rate=VOICE_RATE_SIG,
-            pitch=VOICE_PITCH_SIG,
-            force_carrier=False,
-        )
-        w_sig = _restore_display_punctuation(raw_w_sig, sig_disp) or _estimate_word_timings(sig_disp, dur_sig)
+            w_sig = await synthesize_clean_wav(
+                "Poulpy t'explique !",
+                sig_wav,
+                rate=VOICE_RATE_SIG,
+                pitch=VOICE_PITCH_SIG,
+                force_carrier=False,
+            )
 
-        lead_s = 0.06
-        pause_s = 0.12
-        subprocess.run(
-            [
-                "ffmpeg", "-y", "-v", "error",
-                "-f", "lavfi", "-t", f"{lead_s:.4f}", "-i", "anullsrc=r=44100:cl=stereo",
-                "-i", str(hook_wav),
-                "-f", "lavfi", "-t", f"{pause_s:.4f}", "-i", "anullsrc=r=44100:cl=stereo",
-                "-i", str(sig_wav),
-                "-filter_complex",
-                "[0:a][1:a][2:a][3:a]concat=n=4:v=0:a=1,aformat=sample_rates=44100:channel_layouts=stereo[a]",
-                "-map", "[a]", "-c:a", "pcm_s16le",
-                str(wav_dest),
-            ],
-            check=True,
-        )
-        hook_wav.unlink(missing_ok=True)
-        sig_wav.unlink(missing_ok=True)
+            lead_s = 0.06
+            pause_s = 0.12
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-v", "error",
+                    "-f", "lavfi", "-t", f"{lead_s:.4f}", "-i", "anullsrc=r=44100:cl=stereo",
+                    "-i", str(hook_wav),
+                    "-f", "lavfi", "-t", f"{pause_s:.4f}", "-i", "anullsrc=r=44100:cl=stereo",
+                    "-i", str(sig_wav),
+                    "-filter_complex",
+                    "[0:a][1:a][2:a][3:a]concat=n=4:v=0:a=1,aformat=sample_rates=44100:channel_layouts=stereo[a]",
+                    "-map", "[a]", "-c:a", "pcm_s16le",
+                    str(wav_dest),
+                ],
+                check=True,
+            )
+            hook_wav.unlink(missing_ok=True)
+            sig_wav.unlink(missing_ok=True)
 
-        combined = [
-            {"word": w["word"], "start": w["start"] + lead_s, "end": w["end"] + lead_s}
-            for w in w_hook
-        ]
-        sig_offset = lead_s + dur_hook + pause_s
-        for w in w_sig:
-            combined.append({
-                "word": w["word"],
-                "start": w["start"] + sig_offset,
-                "end": w["end"] + sig_offset,
-                "is_sig": True,
-            })
-        return compact_subtitle_tokens(combined)
+            combined = [
+                {"word": w["word"], "start": w["start"] + lead_s, "end": w["end"] + lead_s}
+                for w in w_hook
+            ]
+            sig_offset = lead_s + dur_hook + pause_s
+            for w in w_sig:
+                combined.append({
+                    "word": w["word"],
+                    "start": w["start"] + sig_offset,
+                    "end": w["end"] + sig_offset,
+                    "is_sig": True,
+                })
+            return combined
 
-    lead_s = 0.06
-    body_wav = TEMP_DIR / "seg0_single.wav"
-    raw_w, _, dur_b = await synthesize_continuous_take_wav(
-        sanitize_spoken_french(text),
+    lead_s = 0.06 if seg_idx == 0 else 0.04
+    body_wav = TEMP_DIR / f"raw_body_{seg_idx:02d}.wav"
+    words = await synthesize_clean_wav(
+        text,
         body_wav,
-        rate=VOICE_RATE_HOOK,
-        force_carrier=True,
+        rate=VOICE_RATE_HOOK if seg_idx == 0 else VOICE_RATE_BODY,
+        force_carrier=(seg_idx == 0),
     )
-    w_aligned = _restore_display_punctuation(raw_w, text) or _estimate_word_timings(text, dur_b)
+
     subprocess.run(
         [
             "ffmpeg", "-y", "-v", "error",
@@ -3042,220 +2904,29 @@ async def prepare_hook_segment_voice(text: str, wav_dest: Path) -> list[dict]:
         check=True,
     )
     body_wav.unlink(missing_ok=True)
-    shifted = [{"word": w["word"], "start": w["start"] + lead_s, "end": w["end"] + lead_s} for w in w_aligned]
-    return compact_subtitle_tokens(shifted)
+    return [{"word": w["word"], "start": w["start"] + lead_s, "end": w["end"] + lead_s} for w in words]
 
 
-def compute_act_frame_splits(valley_times_s: list[float], total_act_frames: int, min_seg_frames: int = 18) -> list[int]:
-    """Convertit les vallées de respiration d'un Acte en numéros de frames entiers à 30 fps dont la somme = total_act_frames."""
-    n_segs = len(valley_times_s) + 1
-    if n_segs <= 1:
-        return [0, total_act_frames]
-
-    splits = [0] + [int(round(t * 30.0)) for t in valley_times_s] + [total_act_frames]
-    for k in range(1, n_segs):
-        min_allowed = splits[k - 1] + min_seg_frames
-        max_allowed = total_act_frames - (n_segs - k) * min_seg_frames
-        splits[k] = max(min_allowed, min(max_allowed, splits[k]))
-    splits[-1] = total_act_frames
-    return splits
-
-
-async def synthesize_story_in_continuous_acts(
-    segments: list[dict],
-    use_sig_fx_seg0: bool,
-) -> list[Path]:
-    """
-    Génère toute la voix off avec la même fluidité naturelle que SpinToKeep (0 € via edge-tts) :
-      - Segment 1 (Intro) : Hook + 'Poulpy t'explique !'.
-      - Segments 2..N : lus par ACTES NARRATIFS CONTINUS de 4 à 5 phrases d'une seule traite
-        (prosodie liée, vraies respirations humaines conservées, zéro coupure audio entre les segments),
-        tout en calant à la frame près les changements de plans B-roll, les poses de Poulpy et le karaoké !
-    """
-    n_segs = len(segments)
-    audio_master_blocks: list[Path] = []
-
-    # 1. Segment 0 (Hook + Jingle)
-    seg0_raw_wav = TEMP_DIR / "voice_seg0_raw.wav"
-    seg0_words = await prepare_hook_segment_voice(segments[0]["text"], seg0_raw_wav)
-    seg0_audio_dur = probe_duration(seg0_raw_wav)
-    has_sig = any(w.get("is_sig") for w in seg0_words)
-    seg0_tail = 0.22 if (use_sig_fx_seg0 and has_sig) else 0.14
-
-    seg0_frames = max(18, math.ceil((seg0_audio_dur + seg0_tail) * 30))
-    segments[0]["frames"] = seg0_frames
-    segments[0]["final_dur"] = seg0_frames / 30.0
-    segments[0]["word_timings"] = seg0_words
-
-    seg0_pad_wav = TEMP_DIR / "block_00_hook.wav"
-    seg0_exact_samples = int(round(segments[0]["final_dur"] * 44100))
+def stretch_segment_audio_and_timings(seg: dict, tempo: float) -> None:
+    """Ajuste imperceptiblement le tempo (ex: 0.95x) en recalant les timestamps de mots."""
+    if abs(tempo - 1.0) < 0.004:
+        return
+    src_wav = seg["wav_path"]
+    stretched_wav = src_wav.with_name(f"{src_wav.stem}_tempo.wav")
     subprocess.run(
         [
-            "ffmpeg", "-y", "-v", "error", "-i", str(seg0_raw_wav),
-            "-af", f"apad,atrim=end_sample={seg0_exact_samples}",
+            "ffmpeg", "-y", "-v", "error", "-i", str(src_wav),
+            "-af", f"atempo={tempo:.5f}",
             "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le",
-            str(seg0_pad_wav),
+            str(stretched_wav),
         ],
         check=True,
     )
-    audio_master_blocks.append(seg0_pad_wav)
-
-    if n_segs <= 1:
-        return audio_master_blocks
-
-    # 2. Découpage des segments 1..N-1 en 3 Actes narratifs équilibrés (~4 à 5 phrases continues par Acte)
-    body_indices = list(range(1, n_segs))
-    n_acts = max(1, math.ceil(len(body_indices) / max(2, STORY_ACT_MAX_SEGMENTS)))
-    acts_idx_groups: list[list[int]] = []
-    for a_i in range(n_acts):
-        s_pos = int(round(a_i * len(body_indices) / n_acts))
-        e_pos = int(round((a_i + 1) * len(body_indices) / n_acts))
-        if e_pos > s_pos:
-            acts_idx_groups.append(body_indices[s_pos:e_pos])
-
-    act_records: list[dict] = []
-    for a_idx, grp_indices in enumerate(acts_idx_groups):
-        disp_texts: list[str] = []
-        spoken_sentences: list[str] = []
-        for s_idx in grp_indices:
-            t_clean = segments[s_idx]["text"].strip()
-            disp_texts.append(t_clean)
-            t_for_tts = t_clean if (t_clean and t_clean[-1] in ".?!…") else f"{t_clean}."
-            spoken_sentences.append(sanitize_spoken_french(t_for_tts))
-
-        act_spoken_paragraph = " ".join(spoken_sentences)
-        act_core_wav = TEMP_DIR / f"act_{a_idx + 1:02d}_core.wav"
-        emitted_words, trim_peaks, core_dur = await synthesize_continuous_take_wav(
-            act_spoken_paragraph,
-            act_core_wav,
-            rate=VOICE_RATE_BODY,
-            force_carrier=False,
-            pre_pad_s=0.030,
-            post_pad_s=0.040,
-        )
-
-        # Ajoute 0.05s d'attaque douce en tête d'acte pour respirer après la coupe précédente
-        lead_s = 0.05
-        act_lead_wav = TEMP_DIR / f"act_{a_idx + 1:02d}_lead.wav"
-        subprocess.run(
-            [
-                "ffmpeg", "-y", "-v", "error",
-                "-f", "lavfi", "-t", f"{lead_s:.4f}", "-i", "anullsrc=r=44100:cl=stereo",
-                "-i", str(act_core_wav),
-                "-filter_complex",
-                "[0:a][1:a]concat=n=2:v=0:a=1,aformat=sample_rates=44100:channel_layouts=stereo[a]",
-                "-map", "[a]", "-c:a", "pcm_s16le",
-                str(act_lead_wav),
-            ],
-            check=True,
-        )
-        act_core_wav.unlink(missing_ok=True)
-
-        per_seg_words_core = align_act_words_to_segments(disp_texts, emitted_words, total_dur=core_dur)
-        per_seg_words: list[list[dict]] = []
-        for w_list in per_seg_words_core:
-            shifted_w = [{"word": w["word"], "start": w["start"] + lead_s, "end": w["end"] + lead_s} for w in w_list]
-            per_seg_words.append(compact_subtitle_tokens(shifted_w))
-
-        # Repère la vallée exacte de respiration PCM entre chaque phrase à l'intérieur de l'Acte continu
-        valleys_s: list[float] = []
-        for k in range(len(grp_indices) - 1):
-            w_prev = per_seg_words_core[k]
-            w_next = per_seg_words_core[k + 1]
-            end_prev_core = w_prev[-1]["end"] if w_prev else (core_dur * (k + 1) / len(grp_indices))
-            start_next_core = w_next[0]["start"] if w_next else end_prev_core + 0.12
-            v_core = snap_pause_to_pcm_valley(trim_peaks, end_prev_core, max(end_prev_core + 0.02, start_next_core))
-            valleys_s.append(v_core + lead_s)
-
-        act_audio_dur = probe_duration(act_lead_wav)
-        tail_pause = 0.38 if (a_idx == len(acts_idx_groups) - 1) else 0.18
-        act_records.append({
-            "act_idx": a_idx,
-            "seg_indices": grp_indices,
-            "wav_path": act_lead_wav,
-            "audio_dur": act_audio_dur,
-            "tail_pause": tail_pause,
-            "per_seg_words": per_seg_words,
-            "valleys_s": valleys_s,
-        })
-
-    # 3. Vérification de la durée minimale > 1 min 05 (66.5 s) sans hacher l'audio
-    est_total = COVER_INTRO_SEC + segments[0]["final_dur"] + sum(r["audio_dur"] + r["tail_pause"] for r in act_records)
-    if est_total < MIN_VIDEO_DURATION_SEC:
-        body_voice_sum = sum(r["audio_dur"] for r in act_records)
-        needed = MIN_VIDEO_DURATION_SEC - est_total
-        if body_voice_sum > 1.0:
-            ideal_tempo = body_voice_sum / (body_voice_sum + needed)
-            applied_tempo = max(0.94, min(0.995, ideal_tempo))
-            if applied_tempo < 0.995:
-                print(f"[PACING] Ajustement léger et fluide du tempo narratif ({applied_tempo:.3f}x) pour >1m05s.")
-                for rec in act_records:
-                    stretched = rec["wav_path"].with_name(f"{rec['wav_path'].stem}_tempo.wav")
-                    subprocess.run(
-                        [
-                            "ffmpeg", "-y", "-v", "error", "-i", str(rec["wav_path"]),
-                            "-af", f"atempo={applied_tempo:.5f}",
-                            "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le",
-                            str(stretched),
-                        ],
-                        check=True,
-                    )
-                    shutil.move(str(stretched), str(rec["wav_path"]))
-                    rec["audio_dur"] = probe_duration(rec["wav_path"])
-                    rec["valleys_s"] = [v / applied_tempo for v in rec["valleys_s"]]
-                    for w_list in rec["per_seg_words"]:
-                        for w in w_list:
-                            w["start"] /= applied_tempo
-                            w["end"] /= applied_tempo
-
-    est_after_tempo = COVER_INTRO_SEC + segments[0]["final_dur"] + sum(r["audio_dur"] + r["tail_pause"] for r in act_records)
-    residual_needed = max(0.0, MIN_VIDEO_DURATION_SEC - est_after_tempo)
-    extra_per_act = residual_needed / max(1, len(act_records))
-
-    # 4. Calage frame-exact (30 fps) des coupes visuelles sur l'audio continu de chaque Acte
-    for rec in act_records:
-        a_idx = rec["act_idx"]
-        target_act_dur = rec["audio_dur"] + rec["tail_pause"] + extra_per_act
-        min_needed_frames = 18 * len(rec["seg_indices"])
-        act_frames = max(min_needed_frames, math.ceil(target_act_dur * 30))
-        act_final_dur = act_frames / 30.0
-
-        act_pad_wav = TEMP_DIR / f"block_{a_idx + 1:02d}_act.wav"
-        exact_act_samples = int(round(act_final_dur * 44100))
-        subprocess.run(
-            [
-                "ffmpeg", "-y", "-v", "error", "-i", str(rec["wav_path"]),
-                "-af", f"apad,atrim=end_sample={exact_act_samples}",
-                "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le",
-                str(act_pad_wav),
-            ],
-            check=True,
-        )
-        rec["wav_path"].unlink(missing_ok=True)
-        audio_master_blocks.append(act_pad_wav)
-
-        f_splits = compute_act_frame_splits(rec["valleys_s"], act_frames, min_seg_frames=18)
-        for local_k, seg_global_idx in enumerate(rec["seg_indices"]):
-            f0, f1 = f_splits[local_k], f_splits[local_k + 1]
-            seg_f = f1 - f0
-            seg_offset_in_act = f0 / 30.0
-            seg_dur = seg_f / 30.0
-
-            segments[seg_global_idx]["frames"] = seg_f
-            segments[seg_global_idx]["final_dur"] = seg_dur
-
-            rel_words = []
-            for w in rec["per_seg_words"][local_k]:
-                rs = max(0.0, w["start"] - seg_offset_in_act)
-                re_val = max(rs + 0.045, min(seg_dur - 0.01, w["end"] - seg_offset_in_act))
-                rel_words.append({"word": w["word"], "start": rs, "end": re_val})
-            segments[seg_global_idx]["word_timings"] = rel_words
-
-    print(
-        f"[VOICE FLOW] Voix continue générée en {len(acts_idx_groups)} actes fluides "
-        f"(modèle={VOICE_NAME}, débit={VOICE_RATE_BODY}) -> zéro coupure robotique entre les phrases."
-    )
-    return audio_master_blocks
+    shutil.move(str(stretched_wav), str(src_wav))
+    seg["audio_dur"] = probe_duration(src_wav)
+    for w in seg["word_timings"]:
+        w["start"] = w["start"] / tempo
+        w["end"] = w["end"] / tempo
 
 
 def probe_duration(media_path: Path) -> float:
@@ -3438,7 +3109,6 @@ def render_video(
     plan: dict,
     ass_path: Path,
     out_mp4: Path,
-    audio_master_blocks: list[Path],
     catalog: dict[str, dict[str, list[Path]]] | None = None,
 ) -> None:
     cover_png = OUTPUT_DIR / "cover.png"
@@ -3455,19 +3125,17 @@ def render_video(
     )
 
     cover_wav = TEMP_DIR / "cover_silence.wav"
-    cover_samples = int(round(COVER_INTRO_SEC * 44100))
     subprocess.run(
         [
             "ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
-            "-af", f"atrim=end_sample={cover_samples}",
-            "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le", str(cover_wav),
+            "-t", f"{COVER_INTRO_SEC:.6f}", "-c:a", "pcm_s16le", str(cover_wav),
         ],
         check=True,
     )
 
     vignette_png = ensure_bg_vignette_png()
     video_clips = [cover_clip]
-    audio_wavs = [cover_wav] + list(audio_master_blocks)
+    audio_wavs = [cover_wav]
     pose_usage_counts: dict[str, int] = {}
 
     for i, seg in enumerate(plan["segments"]):
@@ -3628,6 +3296,19 @@ def render_video(
         )
         video_clips.append(seg_clip)
 
+        seg_wav = TEMP_DIR / f"seg_{i:02d}_pad.wav"
+        exact_samples = int(round(dur * 44100))
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-v", "error", "-i", str(seg["wav_path"]),
+                "-af", f"apad,atrim=end_sample={exact_samples}",
+                "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le",
+                str(seg_wav),
+            ],
+            check=True,
+        )
+        audio_wavs.append(seg_wav)
+
     v_list = TEMP_DIR / "videos.txt"
     v_list.write_text("\n".join(f"file '{p.resolve()}'" for p in video_clips), encoding="utf-8")
     raw_video = TEMP_DIR / "raw_concat.mp4"
@@ -3673,19 +3354,18 @@ def render_video(
     rel_fonts = fonts_dir.relative_to(BASE_DIR).as_posix()
     ass_filter = f"ass={rel_ass}:fontsdir={rel_fonts}"
 
-    # Mastering voix chaleureux et naturel calqué sur SpinToKeep (loudnorm EBU R128 sans boost métallique 3.5 kHz)
     voice_fx = (
         "highpass=f=85,"
-        "equalizer=f=190:width_type=o:width=1.2:g=1.1,"
-        "lowpass=f=13000,"
-        "loudnorm=I=-14.5:TP=-1.2:LRA=8"
+        "equalizer=f=210:width_type=o:width=1.2:g=2.0,"
+        "equalizer=f=3500:width_type=o:width=1.4:g=2.4,"
+        "acompressor=threshold=0.14:ratio=2.8:attack=12:release=110:makeup=1.55"
     )
 
     if music_files:
         sfx_chain = sfx_filter_tpl.format(idx=3)
         music_chain = (
             "[2:a]highpass=f=120,lowpass=f=8200,"
-            "volume='if(lt(t,1.8),0.052+0.022*(t/1.8),0.080)':eval=frame[ma]"
+            "volume='if(lt(t,1.8),0.055+0.022*(t/1.8),0.085)':eval=frame[ma]"
         )
         subprocess.run(
             [
@@ -3804,7 +3484,9 @@ def wait_for_public_url(url: str, retries: int = 20, delay_sec: int = 3) -> None
 
 
 def inspect_buffer_account(graphql_url: str, token: str, target_channel_id: str = "") -> str:
-    """Récupère l'organizationId Buffer et vérifie optionnellement la présence du canal TikTok cible."""
+    """
+    Récupère l'organizationId Buffer et vérifie optionnellement la présence du canal TikTok cible.
+    """
     rich_query = """
     query {
       account {
@@ -3850,6 +3532,7 @@ def inspect_buffer_account(graphql_url: str, token: str, target_channel_id: str 
     except Exception:
         pass
 
+    # Repli minimal si le sous-champ channels n'est pas exposé sur ce schéma
     try:
         min_resp = requests.post(
             graphql_url,
@@ -3872,7 +3555,10 @@ def try_upload_buffer_hosted_asset(
     video_url: str,
     channel_id: str = "",
 ) -> str:
-    """Transfère la vidéo sur le stockage officiel Buffer (uploads.buffer.com) et retourne son asset id."""
+    """
+    Transfère la vidéo sur le stockage officiel Buffer (https://uploads.buffer.com/uploads/url)
+    et retourne son asset id. Recommandé par Buffer depuis déc. 2026 pour fiabiliser TikTok.
+    """
     org_id = inspect_buffer_account(graphql_url, token, target_channel_id=channel_id)
     if not org_id:
         print("[BUFFER UPLOAD] Impossible de lire organizationId, passage aux formats de secours.")
@@ -3913,7 +3599,8 @@ def try_upload_buffer_hosted_asset(
     elif up_resp.status_code in (401, 403):
         print(
             f"[BUFFER UPLOAD] Code {up_resp.status_code} sur uploads.buffer.com : ta clé BUFFER_ACCESS_TOKEN "
-            "n'a probablement pas encore le scope 'assets:write'. Repli sur URL directe..."
+            "n'a probablement pas encore le scope 'assets:write' (clé créée avant déc. 2026). "
+            "Régénère une nouvelle clé sur https://publish.buffer.com/settings/api. Repli sur URL directe..."
         )
     else:
         print(f"[BUFFER UPLOAD] Réponse {up_resp.status_code}: {up_resp.text[:200]} -> repli sur URL directe...")
@@ -3987,6 +3674,7 @@ def publish_via_buffer(video_url: str, cover_url: str, caption: str) -> None:
     }
     """
 
+    # 1. Méthode officielle Buffer (déc. 2026+) : pré-hébergement sur uploads.buffer.com -> attachement par id
     asset_candidates: list = []
     hosted_id = try_upload_buffer_hosted_asset(graphql_url, token, video_url, channel_id=channel_id)
     if hosted_id:
@@ -3996,6 +3684,7 @@ def publish_via_buffer(video_url: str, cover_url: str, caption: str) -> None:
             {"video": {"id": hosted_id, "metadata": {"thumbnailOffset": 0}}},
         ])
 
+    # 2. Formats de secours par URL publique (compatibilité clés API antérieures à déc. 2026)
     asset_candidates.extend([
         [{"video": {"url": video_url, "metadata": {"thumbnailOffset": 0}}}],
         [{"video": {"url": video_url}}],
@@ -4055,6 +3744,7 @@ def publish_via_buffer(video_url: str, cover_url: str, caption: str) -> None:
             err_msg = result.get("message") or str(result)
             last_error = f"{typename}: {err_msg}"
 
+            # Si l'asset vidéo 202 finit encore de générer sa miniature côté Buffer, on attend 10s et on réessaie
             if attempt_ready == 0 and hosted_id and any(w in err_msg.lower() for w in ("processing", "ready", "pending", "download")):
                 print(f"[BUFFER GRAPHQL] Média encore en traitement chez Buffer ({err_msg}), nouvel essai dans 10s...")
                 time.sleep(10)
@@ -4129,24 +3819,50 @@ async def step_generate() -> None:
         if bg_info["is_video"]:
             video_bg_count += 1
 
+        wav_dest = TEMP_DIR / f"voice_{i:02d}.wav"
+        word_timings = await prepare_segment_voice(i, seg["text"], wav_dest)
+        word_timings = compact_subtitle_tokens(word_timings)
+        seg["wav_path"] = wav_dest
+        seg["word_timings"] = word_timings
+        seg["audio_dur"] = probe_duration(wav_dest)
+
     print(f"[BG SUMMARY] {video_bg_count}/{len(segments)} segments en vidéo B-roll animée (mode={BG_MEDIA_MODE}).")
 
-    # Synthèse vocale fluide par actes continus (sans hacher chaque phrase individuellement)
-    audio_master_blocks = await synthesize_story_in_continuous_acts(
-        segments,
-        use_sig_fx_seg0=bool(sig_fx_info),
-    )
-
+    n_segs = len(segments)
     first_seg_has_sig = any(w.get("is_sig") for w in segments[0]["word_timings"])
     use_sig_fx_seg0 = bool(sig_fx_info and first_seg_has_sig)
+
+    seg0_tail = 0.22 if use_sig_fx_seg0 else 0.12
+    base_pauses = [seg0_tail if idx == 0 else (0.38 if idx == n_segs - 1 else 0.15) for idx in range(n_segs)]
+    est_total = COVER_INTRO_SEC + sum(s["audio_dur"] for s in segments) + sum(base_pauses)
+
+    if est_total < MIN_VIDEO_DURATION_SEC and n_segs > 1:
+        body_voice_sum = sum(s["audio_dur"] for s in segments[1:])
+        needed = MIN_VIDEO_DURATION_SEC - est_total
+        if body_voice_sum > 1.0:
+            ideal_tempo = body_voice_sum / (body_voice_sum + needed)
+            applied_tempo = max(0.93, min(0.995, ideal_tempo))
+            if applied_tempo < 0.995:
+                print(f"[PACING] Ajustement doux du tempo corps ({applied_tempo:.3f}x) pour garantir >1m05s sans blanc mort.")
+                for seg in segments[1:]:
+                    stretch_segment_audio_and_timings(seg, applied_tempo)
+
+    raw_voice_total = sum(s["audio_dur"] for s in segments)
+    residual_needed = max(0.0, MIN_VIDEO_DURATION_SEC - (COVER_INTRO_SEC + raw_voice_total + sum(base_pauses)))
+    extra_per_body_seg = residual_needed / max(1, n_segs - 1) if n_segs > 1 else residual_needed
 
     ass_chunks = []
     cursor = COVER_INTRO_SEC
 
     for idx_seg, seg in enumerate(segments):
-        wt = seg.get("word_timings") or []
+        pad_extra = 0.0 if (idx_seg == 0 and n_segs > 1) else extra_per_body_seg
+        target_dur = seg["audio_dur"] + base_pauses[idx_seg] + pad_extra
+        seg["frames"] = max(15, math.ceil(target_dur * 30))
+        seg["final_dur"] = seg["frames"] / 30.0
+
+        wt = seg["word_timings"]
         if not wt:
-            wt = compact_subtitle_tokens(_estimate_word_timings(seg["text"], seg["final_dur"]))
+            wt = compact_subtitle_tokens(_estimate_word_timings(seg["text"], seg["audio_dur"]))
 
         is_seg0_with_video_sig = idx_seg == 0 and use_sig_fx_seg0
         if is_seg0_with_video_sig:
@@ -4167,7 +3883,7 @@ async def step_generate() -> None:
             raw_end = cursor + grp[-1]["end"] + 0.06
             if k + 1 < len(grouped):
                 next_start = cursor + grouped[k + 1][0]["start"]
-                if next_start - (cursor + grp[-1]["end"]) < 0.18:
+                if next_start - (cursor + grp[-1]["end"]) < 0.16:
                     c_end = next_start
                 else:
                     c_end = min(raw_end, next_start)
@@ -4206,7 +3922,7 @@ async def step_generate() -> None:
     write_ass_subtitles(ass_chunks, ass_path)
 
     final_video = OUTPUT_DIR / "final_poulpy.mp4"
-    render_video(plan, ass_path, final_video, audio_master_blocks=audio_master_blocks, catalog=pose_catalog)
+    render_video(plan, ass_path, final_video, catalog=pose_catalog)
 
     caption_text = format_tiktok_caption(plan.get("caption_seo", chosen["title"]))
     (OUTPUT_DIR / "caption.txt").write_text(caption_text, encoding="utf-8")
