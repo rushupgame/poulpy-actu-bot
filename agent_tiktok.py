@@ -45,6 +45,21 @@ MIN_VIDEO_DURATION_SEC = float(os.getenv("MIN_VIDEO_DURATION_SEC", "66.5"))
 COVER_FRAMES = 3
 COVER_INTRO_SEC = COVER_FRAMES / 30.0  # 3 frames exactes à 30 fps (0.10s) pour la miniature
 
+# Dimensions et placements visuels optimisés (Poulpy légèrement agrandi + jingle vidéo 3D "Poulpy t'explique !")
+POULPY_VIDEO_SCALE = int(os.getenv("POULPY_VIDEO_SCALE", "960"))
+POULPY_VIDEO_Y = int(os.getenv("POULPY_VIDEO_Y", "225"))
+SIG_FX_SCALE = int(os.getenv("POULPY_SIG_FX_SCALE", "980"))
+SIG_FX_Y = int(os.getenv("POULPY_SIG_FX_Y", "795"))
+
+EXCLUDED_POSE_KEYS = {
+    "abc",
+    "placeholder",
+    "placeholderpoulpy",
+    "textepoulpytexplique",
+    "poulpytexplique",
+    "logopoulpytexplique",
+}
+
 RSS_FEEDS = [
     ("Google News 1h", "https://news.google.com/rss/search?q=when:1h&hl=fr&gl=FR&ceid=FR:fr"),
     ("Franceinfo", "https://www.francetvinfo.fr/titres.rss"),
@@ -183,8 +198,15 @@ def normalize_pose_key(raw_name: str) -> str:
     return re.sub(r"[^a-z]", "", base)
 
 
+def is_excluded_non_pose_key(key: str) -> bool:
+    """Exclut les vidéos d'habillage texte/logo (ex: textepoulpytexplique.mp4) du catalogue d'expressions."""
+    if not key or key in EXCLUDED_POSE_KEYS:
+        return True
+    return key.startswith(("texte", "logo", "jingle", "titre"))
+
+
 def discover_pose_catalog() -> dict[str, dict[str, list[Path]]]:
-    """Scanne automatiquement asset/poulpy et asset/poulpy_loops pour détecter toutes les poses."""
+    """Scanne automatiquement asset/poulpy et asset/poulpy_loops pour détecter toutes les poses de Poulpy."""
     vid_exts = {".mp4", ".webm", ".mov"}
     img_exts = {".png", ".jpg", ".jpeg", ".webp"}
     folders = [
@@ -208,7 +230,7 @@ def discover_pose_catalog() -> dict[str, dict[str, list[Path]]]:
             if ext not in vid_exts and ext not in img_exts:
                 continue
             key = normalize_pose_key(p.stem)
-            if not key or key in {"placeholder", "placeholderpoulpy"}:
+            if is_excluded_non_pose_key(key):
                 continue
             seen_paths.add(resolved)
             entry = catalog.setdefault(key, {"videos": [], "images": []})
@@ -222,6 +244,28 @@ def discover_pose_catalog() -> dict[str, dict[str, list[Path]]]:
             catalog[default_pose] = {"videos": [], "images": []}
 
     return dict(sorted(catalog.items()))
+
+
+def resolve_sig_fx_video() -> Path | None:
+    """Cherche automatiquement la vidéo d'habillage 'textepoulpytexplique.mp4' dans les dossiers assets."""
+    vid_exts = {".mp4", ".mov", ".webm"}
+    search_dirs = [
+        get_asset_subdir("poulpy", ("*.mp4", "*.mov", "*.webm")),
+        get_asset_subdir("poulpy_loops", ("*.mp4", "*.mov", "*.webm")),
+        get_asset_subdir("sfx", ("*.mp4", "*.mov", "*.webm")),
+        BASE_DIR / "asset",
+        BASE_DIR / "assets",
+        BASE_DIR,
+    ]
+    target_keys = {"textepoulpytexplique", "logopoulpytexplique"}
+    for folder in search_dirs:
+        if not folder.exists():
+            continue
+        for p in sorted(folder.iterdir()):
+            if p.is_file() and p.suffix.lower() in vid_exts:
+                if normalize_pose_key(p.stem) in target_keys:
+                    return p
+    return None
 
 
 def match_available_pose(pose: str, catalog: dict[str, dict[str, list[Path]]]) -> str:
@@ -346,8 +390,7 @@ def _pick_strong_highlight_word(hook_sentence: str, current_hi: str) -> str:
 def synchronize_hook_and_caption(plan: dict) -> None:
     """
     Aligne l'intro parlée du Segment 1 sur la meilleure accroche grand public ('hook_question'
-    ou 1re ligne de 'caption_seo') pour que la vidéo démarre par une question/phrase aussi claire
-    et immédiate qu'un titre viral TikTok, suivie de 'Poulpy t'explique !'.
+    ou 1re ligne de 'caption_seo') suivie de 'Poulpy t'explique !'.
     """
     segments = plan.get("segments") or []
     if not segments:
@@ -361,7 +404,6 @@ def synchronize_hook_and_caption(plan: dict) -> None:
     hook_from_caption = _clean_hook_sentence(first_caption_line)
     hook_from_seg0 = _clean_hook_sentence(segments[0].get("text", ""))
 
-    # Priorité au champ dédié hook_question (placé en tête du JSON), sinon à la 1re ligne de caption_seo
     chosen_hook = ""
     for candidate in (hook_from_field, hook_from_caption, hook_from_seg0):
         wc = len(candidate.split())
@@ -381,7 +423,6 @@ def synchronize_hook_and_caption(plan: dict) -> None:
         segments[0].get("highlight_word", ""),
     )
 
-    # Si caption_seo est présent, assure que sa 1re ligne garde aussi une accroche claire avec émoji
     if caption_raw:
         raw_lines = caption_raw.splitlines()
         for idx_ln, ln in enumerate(raw_lines):
@@ -994,22 +1035,22 @@ def _fit_rgba_sprite(img: Image.Image, out_path: Path) -> Path:
     bbox = img.getbbox()
     if bbox:
         img = img.crop(bbox)
-    img.thumbnail((880, 880), Image.Resampling.LANCZOS)
-    canvas = Image.new("RGBA", (920, 920), (0, 0, 0, 0))
-    cx = (920 - img.width) // 2
-    cy = 920 - img.height - 12
+    img.thumbnail((925, 925), Image.Resampling.LANCZOS)
+    canvas = Image.new("RGBA", (960, 960), (0, 0, 0, 0))
+    cx = (960 - img.width) // 2
+    cy = 960 - img.height - 12
     canvas.alpha_composite(img, (cx, max(0, cy)))
     canvas.save(out_path, "PNG")
     return out_path
 
 
 def remove_outer_white_bg(src_path: Path) -> Path:
-    cached = TEMP_DIR / f"sprite_{src_path.stem}.png"
+    cached = TEMP_DIR / f"sprite960_{src_path.stem}.png"
     if cached.exists():
         return cached
 
     img = Image.open(src_path).convert("RGBA")
-    img.thumbnail((920, 920), Image.Resampling.LANCZOS)
+    img.thumbnail((960, 960), Image.Resampling.LANCZOS)
     w, h = img.size
     px = img.load()
 
@@ -1077,7 +1118,7 @@ def extract_first_frame(video_path: Path, decoder_args: list[str] | None = None)
 
 
 def extract_clean_video_sprite(video_path: Path) -> Path:
-    cached = TEMP_DIR / f"vsprite_{video_path.stem}.png"
+    cached = TEMP_DIR / f"vsprite960_{video_path.stem}.png"
     if cached.exists():
         return cached
 
@@ -1087,7 +1128,7 @@ def extract_clean_video_sprite(video_path: Path) -> Path:
 
     if mode in {"greenscreen", "bluescreen"}:
         rgb = Image.open(frame_png).convert("RGB")
-        rgb.thumbnail((920, 920), Image.Resampling.LANCZOS)
+        rgb.thumbnail((960, 960), Image.Resampling.LANCZOS)
         outer_thr, inner_thr = calibrate_chroma_thresholds(rgb, mode=mode)
         luts = build_chroma_luts(outer_thr, inner_thr)
         rgba = key_chroma_frame_pillow(rgb, luts, mode=mode)
@@ -1117,9 +1158,9 @@ def resolve_poulpy_png(
 
     fallback = TEMP_DIR / "placeholder_poulpy.png"
     if not fallback.exists():
-        img = Image.new("RGBA", (920, 920), (0, 0, 0, 0))
+        img = Image.new("RGBA", (960, 960), (0, 0, 0, 0))
         d = ImageDraw.Draw(img)
-        d.ellipse((110, 110, 810, 810), fill=(245, 130, 165, 255), outline=(40, 20, 30, 255), width=12)
+        d.ellipse((110, 110, 850, 850), fill=(245, 130, 165, 255), outline=(40, 20, 30, 255), width=12)
         img.save(fallback, "PNG")
     return fallback
 
@@ -1131,6 +1172,8 @@ def export_greenscreen_kit() -> None:
     GREENSCREEN_DIR.mkdir(parents=True, exist_ok=True)
     for p in sorted(poulpy_dir.iterdir()):
         if p.is_file() and p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}:
+            if is_excluded_non_pose_key(normalize_pose_key(p.stem)):
+                continue
             clean_sprite = Image.open(remove_outer_white_bg(p)).convert("RGBA")
             gs = Image.new("RGBA", (1080, 1080), (0, 255, 0, 255))
             gx = (1080 - clean_sprite.width) // 2
@@ -1305,18 +1348,215 @@ def key_chroma_frame_pillow(
     return Image.merge("RGBA", (r, dom_clean, b, alpha))
 
 
+def calibrate_fx_chroma_bg(rgb_img: Image.Image, mode: str = "greenscreen") -> tuple[int, int, int, int]:
+    """Mesure la couleur exacte (R0, G0, B0) et l'excès chromatique du fond vert/bleu d'un effet texte/particules."""
+    w, h = rgb_img.size
+    rs, gs, bs = [], [], []
+    coords = (
+        [(x, 4) for x in range(4, max(5, w - 4), max(1, w // 25))]
+        + [(x, max(0, h - 5)) for x in range(4, max(5, w - 4), max(1, w // 25))]
+        + [(4, y) for y in range(4, max(5, h - 4), max(1, h // 25))]
+        + [(max(0, w - 5), y) for y in range(4, max(5, h - 4), max(1, h // 25))]
+    )
+    for x, y in coords:
+        r, g, b = rgb_img.getpixel((x, y))
+        dom, other = (b, max(r, g)) if mode == "bluescreen" else (g, max(r, b))
+        if dom > other + 35:
+            rs.append(r)
+            gs.append(g)
+            bs.append(b)
+    if not gs:
+        return (20, 40, 220, 180) if mode == "bluescreen" else (22, 222, 37, 185)
+    rs.sort()
+    gs.sort()
+    bs.sort()
+    m = len(gs) // 2
+    r0, g0, b0 = rs[m], gs[m], bs[m]
+    e0 = max(60, (b0 - max(r0, g0)) if mode == "bluescreen" else (g0 - max(r0, b0)))
+    return r0, g0, b0, e0
+
+
+def build_fx_unmix_luts(bg_calib: tuple[int, int, int, int]) -> dict:
+    """Pré-calcule les tables de démêlage linéaire pour préserver le texte 3D ET les étincelles dorées sans halo vert."""
+    r0, g0, b0, e0 = bg_calib
+    hi_e = max(45, e0 - 14)
+    lo_e = 5
+    k_lut = [
+        0 if i <= lo_e else (255 if i >= hi_e else int(round(255 * (i - lo_e) / (hi_e - lo_e))))
+        for i in range(256)
+    ]
+    alpha_lut = [0 if k >= 245 else (255 - k) for k in k_lut]
+    return {
+        "k_lut": k_lut,
+        "alpha_lut": alpha_lut,
+        "kr_lut": [int(round((k / 255.0) * r0)) for k in range(256)],
+        "kg_lut": [int(round((k / 255.0) * g0)) for k in range(256)],
+        "kb_lut": [int(round((k / 255.0) * b0)) for k in range(256)],
+    }
+
+
+def _unmix_fx_channel(c: Image.Image, k_img: Image.Image, kc_lut: list[int], k2_img: Image.Image) -> Image.Image:
+    u = ImageChops.subtract(c, k_img.point(kc_lut))
+    u_plus_uk = ImageChops.add(u, ImageChops.multiply(u, k_img))
+    return ImageChops.add(u_plus_uk, ImageChops.multiply(u_plus_uk, k2_img))
+
+
+def key_fx_overlay_pillow(rgb_img: Image.Image, fx_luts: dict, mode: str = "greenscreen") -> Image.Image:
+    """Détoure un titre 3D animé + étincelles lumineuses sur fond vert/bleu sans halo résiduel."""
+    r, g, b = rgb_img.split()
+    if mode == "bluescreen":
+        other_max = ImageChops.lighter(r, g)
+        excess = ImageChops.subtract(b, other_max)
+    else:
+        other_max = ImageChops.lighter(r, b)
+        excess = ImageChops.subtract(g, other_max)
+
+    k_img = excess.point(fx_luts["k_lut"])
+    alpha = excess.point(fx_luts["alpha_lut"])
+    k2_img = ImageChops.multiply(k_img, k_img)
+
+    fr = _unmix_fx_channel(r, k_img, fx_luts["kr_lut"], k2_img)
+    fg_raw = _unmix_fx_channel(g, k_img, fx_luts["kg_lut"], k2_img)
+    fb_raw = _unmix_fx_channel(b, k_img, fx_luts["kb_lut"], k2_img)
+
+    if mode == "bluescreen":
+        fb = ImageChops.darker(fb_raw, ImageChops.lighter(fr, fg_raw))
+        return Image.merge("RGBA", (fr, fg_raw, fb, alpha))
+
+    fg = ImageChops.darker(fg_raw, ImageChops.lighter(fr, fb_raw))
+    return Image.merge("RGBA", (fr, fg, fb_raw, alpha))
+
+
+def prepare_keyed_fx_overlay(video_path: Path, target_box: int = SIG_FX_SCALE) -> dict | None:
+    """
+    Pré-détoure textepoulpytexplique.mp4 (texte 3D + étincelles sur fond vert) en .mov RGBA,
+    rogne les frames vides de début/fin, et encadre par 1 frame transparente de sécurité.
+    """
+    cached_mov = TEMP_DIR / f"keyed_fx_{target_box}_{video_path.stem}.mov"
+    cached_meta = TEMP_DIR / f"keyed_fx_{target_box}_{video_path.stem}.json"
+    if cached_mov.exists() and cached_mov.stat().st_size > 1024 and cached_meta.exists():
+        try:
+            info = json.loads(cached_meta.read_text(encoding="utf-8"))
+            return {"path": cached_mov, "active_dur": float(info["active_dur"])}
+        except Exception:
+            pass
+
+    meta = inspect_video_loop(video_path)
+    mode = meta.get("mode", "greenscreen")
+    decoder_args = meta.get("decoder_args", [])
+    orig_w, orig_h = meta.get("size", (1080, 1080))
+
+    scale_factor = min(float(target_box) / max(1, orig_w), float(target_box) / max(1, orig_h))
+    tw = max(2, (int(round(orig_w * scale_factor)) // 2) * 2)
+    th = max(2, (int(round(orig_h * scale_factor)) // 2) * 2)
+    px_fmt_in = "rgba" if mode == "alpha" else "rgb24"
+    bpp = 4 if mode == "alpha" else 3
+    frame_bytes_len = tw * th * bpp
+
+    dec_cmd = [
+        "ffmpeg", "-v", "error",
+        *decoder_args, "-i", str(video_path),
+        "-t", "10",
+        "-vf", f"fps=30,scale={tw}:{th}",
+        "-f", "rawvideo", "-pix_fmt", px_fmt_in, "-",
+    ]
+    enc_cmd = [
+        "ffmpeg", "-y", "-v", "error",
+        "-f", "rawvideo", "-pix_fmt", "rgba",
+        "-s", f"{tw}x{th}", "-r", "30", "-i", "-",
+        "-an", "-c:v", "qtrle", "-pix_fmt", "argb",
+        str(cached_mov),
+    ]
+
+    t0 = time.time()
+    dec_proc = None
+    enc_proc = None
+    try:
+        dec_proc = subprocess.Popen(dec_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        enc_proc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+        blank_bytes = bytes(tw * th * 4)
+        fx_luts = None
+        started = False
+        pending_empty = 0
+        active_frames = 0
+
+        # Frame 0 transparente : garantit une invisibilité totale avant l'instant exact de "Poulpy t'explique !"
+        enc_proc.stdin.write(blank_bytes)
+
+        while True:
+            raw_buf = _read_exact_bytes(dec_proc.stdout, frame_bytes_len)
+            if len(raw_buf) < frame_bytes_len:
+                break
+
+            if mode == "alpha":
+                rgba_img = Image.frombytes("RGBA", (tw, th), raw_buf)
+            else:
+                rgb_img = Image.frombytes("RGB", (tw, th), raw_buf)
+                if fx_luts is None:
+                    calib = calibrate_fx_chroma_bg(rgb_img, mode="bluescreen" if mode == "bluescreen" else "greenscreen")
+                    fx_luts = build_fx_unmix_luts(calib)
+                rgba_img = key_fx_overlay_pillow(
+                    rgb_img,
+                    fx_luts,
+                    mode="bluescreen" if mode == "bluescreen" else "greenscreen",
+                )
+
+            max_alpha = rgba_img.getchannel("A").getextrema()[1]
+            if max_alpha < 22:
+                if started:
+                    pending_empty += 1
+                continue
+
+            if not started:
+                started = True
+            elif pending_empty > 0:
+                for _ in range(pending_empty):
+                    enc_proc.stdin.write(blank_bytes)
+                active_frames += pending_empty
+                pending_empty = 0
+
+            enc_proc.stdin.write(rgba_img.tobytes())
+            active_frames += 1
+
+        # Frame finale transparente : garantit une disparition nette après l'éclat final
+        enc_proc.stdin.write(blank_bytes)
+        enc_proc.stdin.close()
+        dec_proc.wait(timeout=30)
+        enc_proc.wait(timeout=60)
+
+        if active_frames > 0 and enc_proc.returncode == 0 and cached_mov.exists():
+            total_written = active_frames + 2
+            total_dur = total_written / 30.0
+            cached_meta.write_text(json.dumps({"active_dur": total_dur}), encoding="utf-8")
+            print(
+                f"[SIG FX KEYER] {video_path.name} détouré sans fond vert "
+                f"({active_frames} frames actives {tw}x{th} en {time.time() - t0:.1f}s) -> {cached_mov.name}"
+            )
+            return {"path": cached_mov, "active_dur": total_dur}
+    except Exception as exc:
+        print(f"[SIG FX KEYER] Échec détourage sur {video_path.name} ({exc})")
+        for proc in (enc_proc, dec_proc):
+            if proc and proc.poll() is None:
+                proc.kill()
+
+    cached_mov.unlink(missing_ok=True)
+    cached_meta.unlink(missing_ok=True)
+    return None
+
+
 def prepare_keyed_video_loop(
     video_path: Path,
     mode: str,
     decoder_args: list[str],
     orig_size: tuple[int, int],
 ) -> Path | None:
-    cached_mov = TEMP_DIR / f"keyed_{video_path.stem}.mov"
+    cached_mov = TEMP_DIR / f"keyed_{POULPY_VIDEO_SCALE}_{video_path.stem}.mov"
     if cached_mov.exists() and cached_mov.stat().st_size > 1024:
         return cached_mov
 
     orig_w, orig_h = orig_size
-    scale_factor = min(830.0 / max(1, orig_w), 830.0 / max(1, orig_h))
+    scale_factor = min(float(POULPY_VIDEO_SCALE) / max(1, orig_w), float(POULPY_VIDEO_SCALE) / max(1, orig_h))
     tw = max(2, (int(round(orig_w * scale_factor)) // 2) * 2)
     th = max(2, (int(round(orig_h * scale_factor)) // 2) * 2)
     frame_bytes_len = tw * th * 3
@@ -1452,7 +1692,7 @@ def _finalize_video_choice(chosen_video: Path) -> tuple[Path, bool, dict]:
             chosen_video,
             mode=mode,
             decoder_args=meta.get("decoder_args", []),
-            orig_size=meta.get("size", (830, 830)),
+            orig_size=meta.get("size", (POULPY_VIDEO_SCALE, POULPY_VIDEO_SCALE)),
         )
         if keyed is not None:
             return keyed, True, {"mode": "alpha", "hex": "0x00FF00", "decoder_args": []}
@@ -1509,7 +1749,7 @@ def build_cover(
 
     poulpy = Image.open(resolve_poulpy_png(cover_pose, catalog)).convert("RGBA")
     px = (1080 - poulpy.width) // 2
-    py = 285
+    py = 240
     base.alpha_composite(poulpy, (px, py))
 
     draw = ImageDraw.Draw(base)
@@ -2122,10 +2362,11 @@ def compact_subtitle_tokens(wt: list[dict]) -> list[dict]:
     return out
 
 
-def group_words_for_tiktok(wt: list[dict]) -> list[list[dict]]:
+def group_words_for_tiktok(wt: list[dict], include_sig: bool = True) -> list[list[dict]]:
     """
     Découpe les mots en micro-groupes dynamiques TikTok (1 à 2 mots, ou 3 si petit article <= 12 car.)
-    en coupant sur chaque ponctuation ou pause >= 0.10s, et garde 'POULPY T'EXPLIQUE !' groupé.
+    en coupant sur chaque ponctuation ou pause >= 0.10s.
+    Si include_sig=False (lorsque textepoulpytexplique.mp4 remplace le sous-titre), omet 'POULPY T'EXPLIQUE !'.
     """
     sig_items = [x for x in wt if x.get("is_sig")]
     normal_items = [x for x in wt if not x.get("is_sig")]
@@ -2160,7 +2401,7 @@ def group_words_for_tiktok(wt: list[dict]) -> list[list[dict]]:
 
     if cur:
         groups.append(cur)
-    if sig_items:
+    if include_sig and sig_items:
         groups.append(sig_items)
 
     return groups
@@ -2305,6 +2546,10 @@ def render_video(
             f"eq=contrast=1.06:saturation=1.12:brightness=-0.01[bg]"
         )
 
+        sig_fx = seg.get("sig_fx")
+        out_label = "[vp]" if sig_fx else ",format=yuv420p[v]"
+        ov_fmt = ":format=rgb" if sig_fx else ""
+
         slide_dir = 1 if i % 2 == 0 else -1
         if is_video:
             mode = vid_meta.get("mode", "alpha")
@@ -2314,42 +2559,61 @@ def render_video(
             if mode == "greenscreen":
                 p_chain = (
                     f"[1:v]setpts=N/(30*TB),fps=30,format=rgba,chromakey={hex_c}:0.14:0.04,"
-                    f"despill=type=green,scale=830:830:force_original_aspect_ratio=decrease[p]"
+                    f"despill=type=green,scale={POULPY_VIDEO_SCALE}:{POULPY_VIDEO_SCALE}:force_original_aspect_ratio=decrease[p]"
                 )
             elif mode == "bluescreen":
                 p_chain = (
                     f"[1:v]setpts=N/(30*TB),fps=30,format=rgba,chromakey={hex_c}:0.14:0.04,"
-                    f"despill=type=blue,scale=830:830:force_original_aspect_ratio=decrease[p]"
+                    f"despill=type=blue,scale={POULPY_VIDEO_SCALE}:{POULPY_VIDEO_SCALE}:force_original_aspect_ratio=decrease[p]"
                 )
             else:
                 p_chain = (
                     "[1:v]setpts=N/(30*TB),fps=30,format=rgba,"
-                    "scale=830:830:force_original_aspect_ratio=decrease[p]"
+                    f"scale={POULPY_VIDEO_SCALE}:{POULPY_VIDEO_SCALE}:force_original_aspect_ratio=decrease[p]"
                 )
 
             ov_chain = (
                 f"[bg][p]overlay=x='(W-w)/2+if(lt(t,0.13),{slide_dir}*(0.13-t)*240,0)':"
-                "y='285+if(lt(t,0.13),(0.13-t)*240,0)':shortest=1,format=yuv420p[v]"
+                f"y='{POULPY_VIDEO_Y}+if(lt(t,0.13),(0.13-t)*240,0)':shortest=1{ov_fmt}{out_label}"
             )
             poulpy_input_args = ["-stream_loop", "-1", *dec_args, "-i", str(media_path)]
         else:
             p_chain = (
-                "[1:v]format=rgba,scale=800:800,"
-                "rotate='0.055*sin(2*PI*t/1.25)':ow=920:oh=920:c=none[p]"
+                "[1:v]format=rgba,scale=900:900,"
+                "rotate='0.055*sin(2*PI*t/1.25)':ow=980:oh=980:c=none[p]"
             )
             ov_chain = (
                 f"[bg][p]overlay=x='(W-w)/2+20*sin(2*PI*t/1.9)+if(lt(t,0.14),{slide_dir}*(0.14-t)*250,0)':"
-                "y='255+18*sin(2*PI*t/0.90)+if(lt(t,0.14),(0.14-t)*260,0)':"
-                "shortest=1,format=yuv420p[v]"
+                f"y='215+18*sin(2*PI*t/0.90)+if(lt(t,0.14),(0.14-t)*260,0)':"
+                f"shortest=1{ov_fmt}{out_label}"
             )
             poulpy_input_args = ["-loop", "1", "-r", "30", "-i", str(media_path)]
 
-        vf_complex = f"{bg_chain};{p_chain};{ov_chain}"
+        extra_input_args: list[str] = []
+        if sig_fx:
+            fx_path = sig_fx["path"]
+            fx_start = sig_fx["start"]
+            fx_win = sig_fx["win_dur"]
+            fx_src_dur = max(0.20, sig_fx["active_dur"])
+            scale_ratio = fx_win / fx_src_dur
+            extra_input_args = ["-i", str(fx_path)]
+            fx_chain = (
+                f"[2:v]format=rgba,"
+                f"setpts='(PTS-STARTPTS)*{scale_ratio:.5f}+{fx_start:.4f}/TB',"
+                f"fps=30:start_time=0[sigfx];"
+                f"[vp][sigfx]overlay=x='(W-w)/2':y='{SIG_FX_Y}':eof_action=pass:format=rgb,"
+                f"format=yuv420p[v]"
+            )
+            vf_complex = f"{bg_chain};{p_chain};{ov_chain};{fx_chain}"
+        else:
+            vf_complex = f"{bg_chain};{p_chain};{ov_chain}"
+
         subprocess.run(
             [
                 "ffmpeg", "-y", "-v", "error",
                 "-i", str(bg_path),
                 *poulpy_input_args,
+                *extra_input_args,
                 "-filter_complex", vf_complex,
                 "-map", "[v]", "-frames:v", str(frames), "-r", "30",
                 "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
@@ -2687,6 +2951,12 @@ async def step_generate() -> None:
     }
     print(f"[POULPY] Expressions détectées automatiquement ({len(pose_catalog)}) -> {summary_poses}")
 
+    sig_fx_info = None
+    sig_video_src = resolve_sig_fx_video()
+    if sig_video_src is not None:
+        print(f"[SIG FX] Vidéo signature détectée : {sig_video_src}")
+        sig_fx_info = prepare_keyed_fx_overlay(sig_video_src, target_box=SIG_FX_SCALE)
+
     history = load_history()
     candidates = fetch_fresh_news(history)
     chosen, plan = select_and_script_news(candidates, pose_catalog)
@@ -2719,7 +2989,12 @@ async def step_generate() -> None:
         seg["audio_dur"] = probe_duration(wav_dest)
 
     n_segs = len(segments)
-    base_pauses = [0.12 if idx == 0 else (0.38 if idx == n_segs - 1 else 0.15) for idx in range(n_segs)]
+    first_seg_has_sig = any(w.get("is_sig") for w in segments[0]["word_timings"])
+    use_sig_fx_seg0 = bool(sig_fx_info and first_seg_has_sig)
+
+    # Laisse 0.22s en fin de Segment 1 lorsque l'animation 3D "Poulpy t'explique !" conclut par son éclat
+    seg0_tail = 0.22 if use_sig_fx_seg0 else 0.12
+    base_pauses = [seg0_tail if idx == 0 else (0.38 if idx == n_segs - 1 else 0.15) for idx in range(n_segs)]
     est_total = COVER_INTRO_SEC + sum(s["audio_dur"] for s in segments) + sum(base_pauses)
 
     if est_total < MIN_VIDEO_DURATION_SEC and n_segs > 1:
@@ -2750,7 +3025,20 @@ async def step_generate() -> None:
         if not wt:
             wt = compact_subtitle_tokens(_estimate_word_timings(seg["text"], seg["audio_dur"]))
 
-        grouped = group_words_for_tiktok(wt)
+        is_seg0_with_video_sig = idx_seg == 0 and use_sig_fx_seg0
+        if is_seg0_with_video_sig:
+            sig_words = [w for w in wt if w.get("is_sig")]
+            fx_start = max(0.0, sig_words[0]["start"] - 0.03)
+            fx_end = min(seg["final_dur"] - 0.02, sig_words[-1]["end"] + 0.20)
+            seg["sig_fx"] = {
+                "path": sig_fx_info["path"],
+                "active_dur": sig_fx_info["active_dur"],
+                "start": fx_start,
+                "win_dur": max(0.65, fx_end - fx_start),
+            }
+
+        # Remplace le sous-titre texte "POULPY T'EXPLIQUE !" par la vidéo 3D détourée sur le Segment 1
+        grouped = group_words_for_tiktok(wt, include_sig=not is_seg0_with_video_sig)
 
         for k, grp in enumerate(grouped):
             c_start = cursor + grp[0]["start"]
@@ -2761,6 +3049,8 @@ async def step_generate() -> None:
                     c_end = next_start
                 else:
                     c_end = min(raw_end, next_start)
+            elif is_seg0_with_video_sig:
+                c_end = min(raw_end, cursor + seg["sig_fx"]["start"])
             else:
                 c_end = min(raw_end, cursor + seg["final_dur"] - 0.02)
 
