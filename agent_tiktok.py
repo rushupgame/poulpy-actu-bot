@@ -9,6 +9,7 @@ import io
 import json
 import math
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -45,11 +46,57 @@ MIN_VIDEO_DURATION_SEC = float(os.getenv("MIN_VIDEO_DURATION_SEC", "66.5"))
 COVER_FRAMES = 3
 COVER_INTRO_SEC = COVER_FRAMES / 30.0  # 3 frames exactes à 30 fps (0.10s) pour la miniature
 
-# Dimensions et placements visuels optimisés (Poulpy légèrement agrandi + jingle vidéo 3D "Poulpy t'explique !")
+# Dimensions et placements visuels optimisés (Poulpy agrandi + cover rééquilibrée + jingle 3D + emojis flottants)
 POULPY_VIDEO_SCALE = int(os.getenv("POULPY_VIDEO_SCALE", "960"))
 POULPY_VIDEO_Y = int(os.getenv("POULPY_VIDEO_Y", "225"))
+COVER_POULPY_BOX = int(os.getenv("POULPY_COVER_BOX", "1060"))
+COVER_POULPY_SCALE = int(os.getenv("POULPY_COVER_SCALE", "1035"))
+COVER_POULPY_Y = int(os.getenv("POULPY_COVER_Y", "155"))
+COVER_TEXT_Y_2L = int(os.getenv("POULPY_COVER_TEXT_Y_2L", "1125"))
+COVER_TEXT_Y_1L = int(os.getenv("POULPY_COVER_TEXT_Y_1L", "1195"))
 SIG_FX_SCALE = int(os.getenv("POULPY_SIG_FX_SCALE", "980"))
 SIG_FX_Y = int(os.getenv("POULPY_SIG_FX_Y", "795"))
+EMOJI_STICKER_BOX = int(os.getenv("POULPY_EMOJI_BOX", "230"))
+EMOJI_LEFT_X = int(os.getenv("POULPY_EMOJI_LEFT_X", "58"))
+EMOJI_RIGHT_X = int(os.getenv("POULPY_EMOJI_RIGHT_X", str(1080 - EMOJI_STICKER_BOX - 58)))
+EMOJI_TOP_Y = int(os.getenv("POULPY_EMOJI_TOP_Y", "235"))
+EMOJI_TARGET_MIN = int(os.getenv("POULPY_EMOJI_MIN", "5"))
+EMOJI_TARGET_MAX = int(os.getenv("POULPY_EMOJI_MAX", "6"))
+
+# Mode d'arrière-plan : "video_first" (vidéos gratuites Pixabay puis repli image IA Cloudflare / photo),
+# "mix" (alterne vidéos B-roll Pixabay et images IA Cloudflare), ou "image_only"
+BG_MEDIA_MODE = os.getenv("POULPY_BG_MODE", "video_first").strip().lower()
+
+GENERIC_BROLL_ADJECTIVES = {
+    "wide", "modern", "empty", "dark", "glowing", "shot", "view", "close",
+    "closeup", "background", "scene", "high", "new", "big", "large", "small",
+    "digital", "cinematic", "vertical", "bright", "dramatic", "abstract",
+}
+
+NON_COVER_POSES = {"salut", "outro", "tournoie"}
+
+COVER_KEYWORD_POSE_RULES: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
+    (("pourquoi", "comment", "secret", "coulisse", "enquete", "enquête", "etude", "étude", "mystere", "mystère"), ("enquete", "question", "sceptique", "explique")),
+    (("hausse", "explosion", "flambe", "prix", "tarif", "facture", "impot", "impôt", "taxe", "arnaque", "colere", "colère", "grève", "greve", "abus"), ("colere", "blase", "inquiet", "sceptique")),
+    (("cyber", "pirate", "attaque", "alerte", "risque", "danger", "menace", "panne", "crise", "urgence", "tempete", "tempête", "meteo", "météo", "virus"), ("inquiet", "enquete", "serieux", "peur", "colere")),
+    (("ia", "intelligence", "astuce", "conseil", "nouveau", "innovation", "decouverte", "découverte", "solution", "science"), ("idee", "malin", "enquete", "explique", "fier")),
+    (("vraiment", "faux", "mythe", "piege", "piège", "doute", "promesse", "attention"), ("sceptique", "enquete", "question", "blase")),
+    (("baisse", "chute", "perte", "fermeture", "fin", "crise", "interdit", "suppression"), ("triste", "inquiet", "blase", "serieux")),
+    (("victoire", "record", "succes", "succès", "bonne nouvelle", "baisse des prix"), ("fier", "malin", "idee", "content")),
+]
+
+THEMATIC_EMOJI_POOLS: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
+    (("cyber", "pirate", "hack", "serveur", "donnée", "donnee", "mot de passe", "sécurité", "securite", "numérique", "numerique", "site"), ("💻", "🔒", "🛡️", "⚠️", "🤖", "📱", "🌐", "🔑")),
+    (("ia", "robot", "tech", "algorithme", "application", "smartphone", "écran", "ecran", "internet", "réseau", "reseau"), ("🤖", "📱", "⚡", "💡", "💻", "🛰️", "🔍", "⚙️")),
+    (("prix", "euro", "argent", "budget", "pouvoir d'achat", "inflation", "facture", "banque", "impôt", "impot", "taxe", "salaire", "coût", "cout", "dollar"), ("💶", "💸", "📈", "🧾", "🛒", "🏦", "💰", "📊")),
+    (("train", "sncf", "avion", "aéroport", "aeroport", "voiture", "essence", "carburant", "route", "transport", "métro", "metro", "voyage"), ("🚄", "✈️", "🚗", "⛽", "🎫", "🧳", "🚦", "🗺️")),
+    (("météo", "meteo", "pluie", "orage", "tempête", "tempete", "canicule", "chaleur", "froid", "neige", "climat", "volcan", "séisme", "seisme", "eau"), ("🌧️", "⚡", "🌡️", "🌪️", "🌋", "🌊", "☀️", "🌍")),
+    (("santé", "sante", "médecin", "medecin", "hôpital", "hopital", "médicament", "medicament", "sommeil", "sport", "cerveau", "étude", "etude", "science"), ("🔬", "🏥", "💊", "🧬", "🧠", "📊", "🩺", "🏃")),
+    (("magasin", "supermarché", "supermarche", "ticket", "achat", "consommateur", "alimentation", "repas", "logement", "maison", "électricité", "electricite"), ("🛒", "🧾", "🏠", "⚡", "📦", "🏷️", "🔋", "🍽️")),
+    (("loi", "gouvernement", "état", "etat", "justice", "règle", "regle", "amende", "école", "ecole", "travail", "entreprise"), ("⚖️", "📋", "🏛️", "📢", "📌", "💼", "🎯", "🔍")),
+]
+
+DEFAULT_EMOJI_POOL = ("⚡", "🔍", "📊", "💡", "📌", "🎯", "📢", "⏳", "🌐")
 
 EXCLUDED_POSE_KEYS = {
     "abc",
@@ -349,6 +396,73 @@ def diversify_segment_poses(plan: dict, catalog: dict[str, dict[str, list[Path]]
         seg["pose"] = pose
         counts[pose] = counts.get(pose, 0) + 1
         prev_pose = pose
+
+
+def select_varied_cover_pose(
+    plan: dict,
+    catalog: dict[str, dict[str, list[Path]]],
+    history: list | None = None,
+    chosen_news: dict | None = None,
+) -> str:
+    """
+    Sélectionne une expression de cover variée et pertinente :
+    - Écarte les poses de mouvement/fin inadaptées en miniature fixe (salut, outro, tournoie).
+    - Évite de répéter les poses des dernières vidéos publiées.
+    - Empêche le réflexe systématique 'choque' en valorisant l'émotion spécifique du sujet
+      (enquete, inquiet, colere, sceptique, idee, malin, question, blase, triste, serieux...).
+    """
+    cover_pool = [p for p in catalog.keys() if p not in NON_COVER_POSES] or list(catalog.keys())
+    raw_cover = match_available_pose(plan.get("cover_pose", ""), catalog)
+    if raw_cover not in cover_pool:
+        raw_cover = cover_pool[0]
+
+    recent_covers: list[str] = []
+    for h in (history or [])[-4:]:
+        cp = normalize_pose_key(h.get("cover_pose", ""))
+        if cp:
+            recent_covers.append(cp)
+    recent_block = set(recent_covers[-2:]) if len(cover_pool) > 2 else set(recent_covers[-1:])
+
+    title_txt = ((chosen_news or {}).get("title", "") + " " + plan.get("hook_question", "") + " " + plan.get("cover_title", "")).lower()
+    seed_val = sum((idx + 1) * ord(ch) for idx, ch in enumerate(title_txt)) if title_txt else int(time.time())
+
+    contextual_matches: list[str] = []
+    for kw_tuple, pose_tuple in COVER_KEYWORD_POSE_RULES:
+        if any(kw.lower() in title_txt for kw in kw_tuple):
+            for candidate in pose_tuple:
+                if candidate in cover_pool and candidate not in contextual_matches:
+                    contextual_matches.append(candidate)
+
+    opening_poses: list[str] = []
+    for seg in (plan.get("segments") or [])[:5]:
+        sp = match_available_pose(seg.get("pose", ""), catalog)
+        if sp in cover_pool and sp != "choque" and sp not in opening_poses:
+            opening_poses.append(sp)
+
+    overused_choque = (raw_cover == "choque" and len(cover_pool) > 1 and (seed_val % 6 != 0))
+    needs_replacement = (raw_cover in recent_block) or overused_choque
+
+    if not needs_replacement:
+        plan["cover_pose"] = raw_cover
+        return raw_cover
+
+    ranked_alternatives = [
+        p for p in (contextual_matches + opening_poses)
+        if p not in recent_block and (p != "choque" or not overused_choque)
+    ]
+    if ranked_alternatives:
+        chosen_pose = ranked_alternatives[seed_val % len(ranked_alternatives)]
+        plan["cover_pose"] = chosen_pose
+        return chosen_pose
+
+    fallback_pool = [
+        p for p in cover_pool
+        if p not in recent_block and p not in {"choque", "zen", "content"}
+    ] or [p for p in cover_pool if p not in recent_block] or cover_pool
+
+    chosen_pose = fallback_pool[seed_val % len(fallback_pool)]
+    plan["cover_pose"] = chosen_pose
+    return chosen_pose
 
 
 def _clean_hook_sentence(raw_hook: str) -> str:
@@ -729,6 +843,7 @@ def ask_groq_json(
 def select_and_script_news(
     candidates: list,
     pose_catalog: dict[str, dict[str, list[Path]]],
+    history: list | None = None,
 ) -> tuple[dict, dict]:
     client = Groq(api_key=os.environ["GROQ_API_KEY"])
     candidate_models = get_ranked_groq_models(client)
@@ -774,7 +889,13 @@ def select_and_script_news(
     )
 
     poses_json_list, pose_rules_block = build_pose_prompt_rules(pose_catalog)
-    sample_hook_pose = "choque" if "choque" in pose_catalog else next(iter(pose_catalog.keys()))
+    recent_covers = {normalize_pose_key(h.get("cover_pose", "")) for h in (history or [])[-3:] if h.get("cover_pose")}
+    cover_example_pool = [
+        p for p in ("enquete", "inquiet", "sceptique", "colere", "question", "idee", "malin", "blase", "serieux")
+        if p in pose_catalog and p not in recent_covers
+    ] or [p for p in pose_catalog.keys() if p not in NON_COVER_POSES and p != "choque"] or list(pose_catalog.keys())
+    sample_cover_pose = cover_example_pool[sum(ord(c) for c in chosen["title"]) % len(cover_example_pool)]
+    sample_hook_pose = "enquete" if "enquete" in pose_catalog else sample_cover_pose
 
     script_prompt = f"""
 Génère en JSON strict le paquet de production d'une vidéo TikTok 'Poulpy t'explique' de 1 minute 08 à 1 minute 14 (~245 à 265 mots parlés au total, rythme dynamique sans blanc mort).
@@ -801,17 +922,19 @@ Règles impératives :
 7. "visual_topic_en" : le sujet visuel concret global de la vidéo en 2 ou 3 mots anglais physiques (ex: "server room datacenter", "high speed train").
 8. VARIÉTÉ & COHÉRENCE DES POSES ("cover_pose" et chaque "pose" de segment, exactement parmi {poses_json_list}) :
 {pose_rules_block}
-   Exploite toute la palette d'expressions disponible : ne mets jamais deux fois la même pose d'affilée et évite de réutiliser une pose plus de 2 fois dans la vidéo.
+   - Pour "cover_pose" : INTERDICTION de mettre systématiquement "choque" (et n'utilise ni "salut", ni "outro", ni "tournoie" en cover). Choisis l'expression du visage la plus parlante selon l'angle précis du sujet (ex: "enquete" pour un décryptage/mystère, "inquiet" pour un risque, "colere" ou "blase" pour une hausse/arnaque, "sceptique" pour un doute, "idee" ou "malin" pour une innovation/astuce, "triste" pour une perte, "question" pour un débat).
+   - Exploite toute la palette d'expressions sur les 15 segments : ne mets jamais deux fois la même pose d'affilée et évite de réutiliser une pose plus de 2 fois dans la vidéo.
 9. "highlight_word" : 1 mot fort présent exactement dans "text" du segment à mettre en valeur.
-10. "bg_prompt" : décor grand angle en anglais (10 à 14 mots) différent à chaque segment, lié au sujet, SANS aucun humain ni silhouette, SANS texte ni poulpe (ex: "wide shot of glowing server racks inside dark modern datacenter, blue neon, no people, no text").
-11. "bg_query" : 3 mots anglais d'OBJETS OU LIEUX PHYSIQUES CONCRETS liés au sujet (ex: "server room cables", "laptop padlock screen", "keyboard circuit board" — JAMAIS de mots abstraits comme "vulnerability", "protection", "dynamic" ou "question").
+10. "topic_emoji" : 1 seul émoji visuel concret et varié illustrant précisément l'idée ou l'objet du segment (ex: "💻", "🔒", "💶", "🚄", "⚡", "📈", "🌧️", "🛒", "🔬" — change d'émoji à chaque segment).
+11. "bg_prompt" : décor grand angle en anglais (10 à 14 mots) différent à chaque segment, lié au sujet, SANS aucun humain ni silhouette, SANS texte ni poulpe (ex: "wide shot of glowing server racks inside dark modern datacenter, blue neon, no people, no text").
+12. "bg_query" : 2 ou 3 mots anglais simples d'OBJETS, LIEUX OU ACTIONS PHYSIQUES CONCRETS idéaux pour chercher une vidéo stock B-roll sur Pixabay (ex: "server room", "high speed train", "supermarket checkout", "volcano lava" — JAMAIS de mots abstraits comme "vulnerability", "protection", "dynamic" ou "question").
 
 Format JSON attendu :
 {{
   "hook_question": "Pourquoi les cyberattaques explosent partout en fin d'année ?",
   "cover_title": "ALERTE CYBER",
   "theme_color": "steel_blue",
-  "cover_pose": "{sample_hook_pose}",
+  "cover_pose": "{sample_cover_pose}",
   "visual_topic_en": "datacenter server cybersecurity",
   "caption_seo": "🚨 Pourquoi les cyberattaques explosent partout en fin d'année ?\\n\\n📌 Ce qu'il faut retenir :\\n• Point 1\\n• Point 2\\n• Point 3\\n\\nSource : ...\\nTu as déjà été ciblé ? Dis-le en commentaire 👇\\n\\n#poulpytexplique #actualites #decryptage #france #info",
   "segments": [
@@ -819,8 +942,9 @@ Format JSON attendu :
       "text": "Pourquoi les cyberattaques explosent partout en fin d'année ? Poulpy t'explique !",
       "pose": "{sample_hook_pose}",
       "highlight_word": "cyberattaques",
+      "topic_emoji": "💻",
       "bg_prompt": "wide shot of glowing server racks inside dark modern datacenter, blue light, no people, no text",
-      "bg_query": "datacenter server racks"
+      "bg_query": "datacenter server"
     }}
   ]
 }}
@@ -868,7 +992,25 @@ Format JSON attendu :
             print(f"[SCRIPT] Conservation du premier jet ({exc})")
 
     diversify_segment_poses(plan, pose_catalog)
+    chosen_cover_pose = select_varied_cover_pose(plan, pose_catalog, history=history, chosen_news=chosen)
+    print(f"[COVER POSE] Expression retenue pour la miniature : {chosen_cover_pose}")
     return chosen, plan
+
+
+def ensure_bg_vignette_png() -> Path:
+    """Crée et met en cache le calque RGBA d'assombrissement (contraste Poulpy + lisibilité sous-titres) pour les fonds vidéo."""
+    vig_path = TEMP_DIR / "bg_vignette_1080x1920.png"
+    if vig_path.exists() and vig_path.stat().st_size > 1024:
+        return vig_path
+
+    overlay = Image.new("RGBA", (1080, 1920), (0, 0, 0, 34))
+    odraw = ImageDraw.Draw(overlay)
+    for y in range(1000, 1920):
+        ratio = (y - 1000) / 920.0
+        alpha = int(34 + 128 * (ratio ** 1.25))
+        odraw.line([(0, y), (1080, y)], fill=(0, 0, 0, min(176, alpha)))
+    overlay.save(vig_path, "PNG")
+    return vig_path
 
 
 def polish_bg_image(img: Image.Image, blur_radius: float) -> Image.Image:
@@ -878,14 +1020,211 @@ def polish_bg_image(img: Image.Image, blur_radius: float) -> Image.Image:
         img = img.filter(ImageFilter.GaussianBlur(radius=blur_radius))
 
     rgba = img.convert("RGBA")
-    overlay = Image.new("RGBA", (1080, 1920), (0, 0, 0, 34))
-    odraw = ImageDraw.Draw(overlay)
-    for y in range(1000, 1920):
-        ratio = (y - 1000) / 920.0
-        alpha = int(34 + 128 * (ratio ** 1.25))
-        odraw.line([(0, y), (1080, y)], fill=(0, 0, 0, min(176, alpha)))
-
+    overlay = Image.open(ensure_bg_vignette_png()).convert("RGBA")
     return Image.alpha_composite(rgba, overlay).convert("RGB")
+
+
+def _build_bg_tag_filters(visual_topic_en: str, bg_query: str) -> tuple[set[str], set[str]]:
+    context_low = f"{visual_topic_en} {bg_query}".lower()
+    raw_banned = {
+        "portrait", "selfie", "face", "headshot", "model", "bride", "wedding",
+        "christmas", "advent", "santa", "easter", "halloween", "baby", "gift",
+        "flower", "flowers", "blossom", "petal", "flora", "butterfly", "insect",
+        "makeup", "lipstick", "dance", "dancing", "yoga",
+    }
+    banned_tags = {t for t in raw_banned if t not in context_low}
+    human_tags = {
+        "person", "woman", "man", "girl", "boy", "people", "talking", "interview",
+        "silhouette", "hoodie", "walking", "pedestrian", "human", "smiling", "couple",
+    }
+    return banned_tags, human_tags
+
+
+def _build_broll_queries(bg_query: str, visual_topic_en: str) -> list[str]:
+    """Construit une cascade de requêtes courtes et concrètes (1 à 3 mots) optimisées pour Pixabay Videos."""
+    raw_q = [w for w in re.findall(r"[a-zA-Z0-9]+", (bg_query or "").lower()) if len(w) > 1]
+    raw_t = [w for w in re.findall(r"[a-zA-Z0-9]+", (visual_topic_en or "").lower()) if len(w) > 1]
+
+    q_nouns = [w for w in raw_q if w not in GENERIC_BROLL_ADJECTIVES] or raw_q
+    t_nouns = [w for w in raw_t if w not in GENERIC_BROLL_ADJECTIVES] or raw_t
+
+    raw_candidates: list[str] = []
+    if q_nouns:
+        raw_candidates.append(" ".join(q_nouns[:3]))
+    if len(q_nouns) >= 3:
+        raw_candidates.append(" ".join(q_nouns[:2]))
+        raw_candidates.append(" ".join(q_nouns[1:3]))
+    if len(q_nouns) == 2:
+        raw_candidates.append(" ".join(q_nouns))
+    if t_nouns and q_nouns:
+        if t_nouns[0] not in q_nouns[:2]:
+            raw_candidates.append(f"{t_nouns[0]} {q_nouns[0]}")
+    if t_nouns:
+        raw_candidates.append(" ".join(t_nouns[:2]))
+    for w in q_nouns + t_nouns:
+        if w not in GENERIC_BROLL_ADJECTIVES and len(w) >= 3:
+            raw_candidates.append(w)
+
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for c in raw_candidates:
+        c_clean = c.strip()
+        if c_clean and c_clean not in seen:
+            seen.add(c_clean)
+            deduped.append(c_clean)
+    return deduped
+
+
+def _validate_and_extract_video_cover(video_path: Path, cover_jpg_dest: Path) -> bool:
+    """Vérifie que le fichier vidéo téléchargé est décodable par FFmpeg et extrait une miniature 9:16 propre."""
+    if not video_path.exists() or video_path.stat().st_size < 15_000:
+        return False
+
+    raw_frame = video_path.with_suffix(".probe_frame.jpg")
+    try:
+        for seek_s in ("0.35", "0.0"):
+            res = subprocess.run(
+                [
+                    "ffmpeg", "-y", "-v", "error",
+                    "-ss", seek_s, "-i", str(video_path),
+                    "-frames:v", "1", str(raw_frame),
+                ],
+                check=False,
+            )
+            if res.returncode == 0 and raw_frame.exists() and raw_frame.stat().st_size > 1024:
+                img = Image.open(raw_frame)
+                polish_bg_image(img, blur_radius=2.6).save(cover_jpg_dest, "JPEG", quality=90)
+                raw_frame.unlink(missing_ok=True)
+                return True
+    except Exception:
+        pass
+
+    raw_frame.unlink(missing_ok=True)
+    return False
+
+
+def _download_stream_to_file(url: str, dest: Path, max_bytes: int = 28_000_000) -> bool:
+    """Télécharge un clip vidéo MP4 en streaming avec plafond de sécurité anti-4K."""
+    try:
+        with requests.get(url, stream=True, timeout=30) as resp:
+            if resp.status_code != 200:
+                return False
+            clen = int(resp.headers.get("Content-Length") or 0)
+            if clen > max_bytes:
+                return False
+            total = 0
+            with open(dest, "wb") as fh:
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > max_bytes:
+                        fh.close()
+                        dest.unlink(missing_ok=True)
+                        return False
+                    fh.write(chunk)
+        return dest.exists() and dest.stat().st_size > 15_000
+    except Exception:
+        dest.unlink(missing_ok=True)
+        return False
+
+
+def _pick_best_pixabay_mp4(videos_dict: dict) -> tuple[str, bool]:
+    """Sélectionne le flux MP4 optimal sur Pixabay Videos ('medium' 720p ou 'large' 1080p léger)."""
+    if not isinstance(videos_dict, dict):
+        return "", False
+
+    for tier_name in ("medium", "large", "small"):
+        tier = videos_dict.get(tier_name) or {}
+        url = (tier.get("url") or "").strip()
+        if not url:
+            continue
+        size_b = int(tier.get("size") or 0)
+        if size_b > 26_000_000:
+            continue
+        w = int(tier.get("width") or 0)
+        h = int(tier.get("height") or 0)
+        return url, (h >= w and h > 0)
+    return "", False
+
+
+def try_fetch_free_bg_video(
+    bg_query: str,
+    visual_topic_en: str,
+    video_dest: Path,
+    cover_jpg_dest: Path,
+    used_ids: set[str],
+) -> bool:
+    """
+    Cherche une vidéo B-roll gratuite et libre de droits à 0 € :
+    1) Pixabay Videos API (via la clé PIXABAY_API_KEY existante).
+    2) Dossier local optionnel asset/bg_videos/ si présent.
+    """
+    banned_tags, human_tags = _build_bg_tag_filters(visual_topic_en, bg_query)
+    queries = _build_broll_queries(bg_query, visual_topic_en)
+
+    pixabay_key = os.getenv("PIXABAY_API_KEY", "").strip()
+    if pixabay_key:
+        for q_str in queries[:6]:
+            try:
+                r = requests.get(
+                    "https://pixabay.com/api/videos/",
+                    params={
+                        "key": pixabay_key,
+                        "q": q_str[:95],
+                        "video_type": "all",
+                        "safesearch": "true",
+                        "per_page": 25,
+                    },
+                    timeout=20,
+                )
+                if r.status_code != 200:
+                    continue
+                hits = r.json().get("hits", [])
+                ranked_candidates: list[tuple[int, int, int, str, str]] = []
+
+                for idx_h, h in enumerate(hits):
+                    vid_id = f"pixabay_v_{h.get('id', '')}"
+                    dur = float(h.get("duration") or 0)
+                    if not h.get("id") or vid_id in used_ids or dur < 3.0 or dur > 120.0:
+                        continue
+                    htags = {t.strip().lower() for t in (h.get("tags") or "").split(",") if t.strip()}
+                    if htags & banned_tags:
+                        continue
+                    mp4_url, is_portrait = _pick_best_pixabay_mp4(h.get("videos", {}))
+                    if not mp4_url:
+                        continue
+                    no_human_score = 0 if (htags & human_tags) else 1
+                    portrait_score = 1 if is_portrait else 0
+                    ranked_candidates.append((no_human_score, portrait_score, -idx_h, vid_id, mp4_url))
+
+                ranked_candidates.sort(reverse=True)
+                for _, _, _, chosen_id, mp4_url in ranked_candidates[:2]:
+                    if _download_stream_to_file(mp4_url, video_dest) and _validate_and_extract_video_cover(video_dest, cover_jpg_dest):
+                        used_ids.add(chosen_id)
+                        print(f"[BG VIDEO] Pixabay '{q_str}' -> {video_dest.name}")
+                        return True
+                    video_dest.unlink(missing_ok=True)
+            except Exception as exc:
+                print(f"[PIXABAY VIDEO] Essai '{q_str}' ignoré ({exc})")
+
+    local_bg_dir = get_asset_subdir("bg_videos", ("*.mp4", "*.mov", "*.webm"))
+    if local_bg_dir.exists():
+        local_clips = [
+            p for p in sorted(local_bg_dir.iterdir())
+            if p.is_file() and p.suffix.lower() in {".mp4", ".mov", ".webm"}
+        ]
+        for clip in local_clips:
+            cid = f"local_v_{clip.name}"
+            if cid not in used_ids:
+                shutil.copy2(clip, video_dest)
+                if _validate_and_extract_video_cover(video_dest, cover_jpg_dest):
+                    used_ids.add(cid)
+                    print(f"[BG VIDEO] Boucle locale -> {clip.name}")
+                    return True
+                video_dest.unlink(missing_ok=True)
+
+    return False
 
 
 def generate_bg_image(
@@ -941,18 +1280,7 @@ def generate_bg_image(
 
     pixabay_key = os.getenv("PIXABAY_API_KEY", "").strip()
     if pixabay_key:
-        context_low = f"{visual_topic_en} {bg_query}".lower()
-        raw_banned = {
-            "portrait", "selfie", "face", "headshot", "model", "bride", "wedding",
-            "christmas", "advent", "santa", "easter", "halloween", "baby", "gift",
-            "flower", "flowers", "blossom", "petal", "flora", "butterfly", "insect",
-        }
-        banned_tags = {t for t in raw_banned if t not in context_low}
-        human_tags = {
-            "person", "woman", "man", "girl", "boy", "people",
-            "silhouette", "hoodie", "walking", "pedestrian", "human",
-        }
-
+        banned_tags, human_tags = _build_bg_tag_filters(visual_topic_en, bg_query)
         search_attempts = [
             (bg_query.strip(), "vertical"),
             (f"{visual_topic_en} {bg_query}".strip(), "vertical"),
@@ -984,7 +1312,7 @@ def generate_bg_image(
                 no_human_hits = []
                 for h in hits:
                     u = h.get("largeImageURL") or h.get("webformatURL")
-                    hit_key = str(h.get("id") or h.get("pageURL") or u or "")
+                    hit_key = f"pixabay_i_{h.get('id') or h.get('pageURL') or u or ''}"
                     if not u or not hit_key or hit_key in used_ids:
                         continue
                     htags = {t.strip().lower() for t in h.get("tags", "").split(",")}
@@ -1016,6 +1344,32 @@ def generate_bg_image(
     return dest
 
 
+def acquire_segment_background(
+    seg_idx: int,
+    prompt: str,
+    bg_query: str,
+    visual_topic_en: str,
+    theme_color: str,
+    used_ids: set[str],
+) -> dict:
+    """
+    Fournit l'arrière-plan d'un segment à 0 € :
+    - 'video_first' (défaut) : cherche une vraie vidéo B-roll gratuite via Pixabay Vidéos,
+      et bascule automatiquement sur une image IA Cloudflare / photo animée si aucun clip propre ne correspond.
+    - 'mix' : alterne vidéos B-roll (2 segments sur 3) et illustrations IA Cloudflare (1 segment sur 3).
+    - 'image_only' : conserve uniquement les images animées par zoompan.
+    """
+    jpg_dest = TEMP_DIR / f"bg_{seg_idx:02d}.jpg"
+    vid_dest = TEMP_DIR / f"bg_{seg_idx:02d}.mp4"
+
+    want_video = BG_MEDIA_MODE == "video_first" or (BG_MEDIA_MODE == "mix" and (seg_idx % 3 != 2))
+    if want_video:
+        if try_fetch_free_bg_video(bg_query, visual_topic_en, vid_dest, jpg_dest, used_ids):
+            return {"path": vid_dest, "is_video": True, "cover_path": jpg_dest}
+
+    img_path = generate_bg_image(prompt, bg_query, visual_topic_en, theme_color, jpg_dest, used_ids=used_ids)
+    return {"path": img_path, "is_video": False, "cover_path": img_path}
+
 def resolve_font(size: int) -> ImageFont.FreeTypeFont:
     fonts_dir = get_asset_subdir("fonts", ("*.ttf", "*.otf"))
     candidates = [
@@ -1031,26 +1385,276 @@ def resolve_font(size: int) -> ImageFont.FreeTypeFont:
     return ImageFont.load_default()
 
 
-def _fit_rgba_sprite(img: Image.Image, out_path: Path) -> Path:
-    bbox = img.getbbox()
+def resolve_emoji_font() -> ImageFont.FreeTypeFont | None:
+    """Charge la police couleur NotoColorEmoji (installée sur Ubuntu / GitHub Actions) à sa taille bitmap native 109."""
+    candidates = [
+        Path("/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf"),
+        BASE_DIR / "assets" / "fonts" / "NotoColorEmoji.ttf",
+        BASE_DIR / "asset" / "fonts" / "NotoColorEmoji.ttf",
+    ]
+    for p in candidates:
+        if p.exists():
+            try:
+                return ImageFont.truetype(str(p), size=109)
+            except Exception:
+                continue
+    return None
+
+
+def extract_first_emoji(raw_text: str) -> str:
+    """Extrait proprement le premier émoji complet (y compris séquences ZWJ / modificateurs) d'une chaîne."""
+    s = (raw_text or "").strip()
+    if not s:
+        return ""
+    chars: list[str] = []
+    started = False
+    for ch in s:
+        cp = ord(ch)
+        is_emoji_part = (
+            cp >= 0x2600
+            or cp in (0x200D, 0xFE0F, 0x20E3)
+            or (0x2190 <= cp <= 0x25FF)
+            or (0x1F000 <= cp <= 0x1FAFF)
+        )
+        if is_emoji_part:
+            if not started and cp in (0x200D, 0xFE0F, 0x20E3):
+                continue
+            started = True
+            chars.append(ch)
+            if len(chars) >= 2 and chars[-2] != "\u200d" and cp not in (0x200D, 0xFE0F, 0x20E3) and not (0x1F3FB <= cp <= 0x1F3FF):
+                if not (0x1F1E6 <= ord(chars[0]) <= 0x1F1FF and len(chars) == 2 and 0x1F1E6 <= cp <= 0x1F1FF):
+                    chars.pop()
+                    break
+        elif started:
+            break
+    return "".join(chars)
+
+
+def _fetch_noto_hd_emoji_png(emoji_str: str) -> Image.Image | None:
+    """Tente de récupérer le PNG officiel 512x512 Google Noto Emoji pour un piqué vectoriel maximal."""
+    codepoints = [f"{ord(ch):x}" for ch in emoji_str if ord(ch) != 0xFE0F]
+    if not codepoints:
+        return None
+    slug = "_".join(codepoints)
+    cache_raw = TEMP_DIR / f"noto512_{slug}.png"
+    if cache_raw.exists() and cache_raw.stat().st_size > 256:
+        try:
+            return Image.open(cache_raw).convert("RGBA")
+        except Exception:
+            cache_raw.unlink(missing_ok=True)
+
+    url = f"https://fonts.gstatic.com/s/e/notoemoji/latest/{slug}/512.png"
+    try:
+        r = requests.get(url, timeout=3.5)
+        if r.status_code == 200 and len(r.content) > 256:
+            cache_raw.write_bytes(r.content)
+            return Image.open(io.BytesIO(r.content)).convert("RGBA")
+    except Exception:
+        pass
+    return None
+
+
+def render_emoji_sticker_png(
+    emoji_str: str,
+    side: str,
+    out_png: Path,
+    box_size: int = EMOJI_STICKER_BOX,
+) -> bool:
+    """
+    Génère un sticker émoji RGBA haute définition avec légère inclinaison dynamique,
+    contour blanc sticker et ombre portée douce pour ressortir sur n'importe quel fond vidéo.
+    """
+    clean_em = extract_first_emoji(emoji_str)
+    if not clean_em:
+        return False
+
+    glyph: Image.Image | None = _fetch_noto_hd_emoji_png(clean_em)
+    if glyph is None:
+        font = resolve_emoji_font()
+        if font is None:
+            return False
+        raw = Image.new("RGBA", (240, 240), (0, 0, 0, 0))
+        d = ImageDraw.Draw(raw)
+        try:
+            d.text((40, 40), clean_em, font=font, embedded_color=True)
+        except Exception:
+            stripped = clean_em.replace("\ufe0f", "")
+            if not stripped:
+                return False
+            try:
+                d.text((40, 40), stripped, font=font, embedded_color=True)
+            except Exception:
+                return False
+        bbox = raw.getbbox()
+        if not bbox:
+            return False
+        glyph = raw.crop(bbox)
+
+    g_bbox = glyph.getchannel("A").point(lambda a: 255 if a > 12 else 0).getbbox()
+    if not g_bbox:
+        return False
+    glyph = glyph.crop(g_bbox)
+
+    target_glyph = int(box_size * 0.68)
+    gw, gh = glyph.size
+    scale = min(target_glyph / max(1, gw), target_glyph / max(1, gh))
+    nw = max(2, int(round(gw * scale)))
+    nh = max(2, int(round(gh * scale)))
+    glyph = glyph.resize((nw, nh), Image.Resampling.LANCZOS)
+
+    tilt_deg = 9.0 if side == "left" else -9.0
+    glyph = glyph.rotate(tilt_deg, resample=Image.Resampling.BICUBIC, expand=True)
+
+    canvas = Image.new("RGBA", (box_size, box_size), (0, 0, 0, 0))
+    gx = (box_size - glyph.width) // 2
+    gy = (box_size - glyph.height) // 2
+
+    alpha = glyph.getchannel("A")
+    rim_alpha = alpha.filter(ImageFilter.MaxFilter(9)).filter(ImageFilter.GaussianBlur(1.4))
+    rim = Image.new("RGBA", glyph.size, (255, 255, 255, 0))
+    rim.putalpha(rim_alpha)
+
+    shadow_alpha = alpha.filter(ImageFilter.MaxFilter(7)).filter(ImageFilter.GaussianBlur(6.5))
+    shadow_alpha = shadow_alpha.point([int(i * 0.55) for i in range(256)])
+    shadow = Image.new("RGBA", glyph.size, (0, 0, 0, 0))
+    shadow.putalpha(shadow_alpha)
+
+    canvas.alpha_composite(shadow, (gx, min(box_size - glyph.height, gy + 8)))
+    canvas.alpha_composite(rim, (gx, gy))
+    canvas.alpha_composite(glyph, (gx, gy))
+    canvas.save(out_png, "PNG")
+    return out_png.exists() and out_png.stat().st_size > 256
+
+
+def _pick_fallback_topic_emoji(context_text: str, used_emojis: set[str]) -> str:
+    low = context_text.lower()
+    scored_pools: list[tuple[int, tuple[str, ...]]] = []
+    for kw_tuple, em_tuple in THEMATIC_EMOJI_POOLS:
+        hits = sum(1 for kw in kw_tuple if kw in low)
+        if hits > 0:
+            scored_pools.append((hits, em_tuple))
+    scored_pools.sort(key=lambda x: x[0], reverse=True)
+
+    for _, em_tuple in scored_pools:
+        for em in em_tuple:
+            if em not in used_emojis:
+                return em
+    for em in DEFAULT_EMOJI_POOL:
+        if em not in used_emojis:
+            return em
+    return "⚡"
+
+
+def prepare_floating_emojis(plan: dict, chosen_news: dict | None = None) -> int:
+    """
+    Sélectionne 5 ou 6 segments répartis harmonieusement sur la vidéo (hors Segment 1 déjà habillé
+    par le jingle 3D), positionne chaque émoji aléatoirement en haut à gauche ou en haut à droite
+    de Poulpy, et génère les stickers PNG correspondants au sujet.
+    """
+    segments = plan.get("segments") or []
+    n_segs = len(segments)
+    if n_segs <= 1:
+        return 0
+
+    seed_material = f"{time.time_ns()}_{(chosen_news or {}).get('title', '')}_{plan.get('cover_title', '')}"
+    rng = random.Random(seed_material)
+
+    lo_cnt = max(1, min(EMOJI_TARGET_MIN, EMOJI_TARGET_MAX))
+    hi_cnt = max(lo_cnt, EMOJI_TARGET_MAX)
+    eligible = list(range(1, n_segs))
+    target_count = min(len(eligible), rng.randint(lo_cnt, hi_cnt))
+
+    chosen_indices: list[int] = []
+    n_elig = len(eligible)
+    for b in range(target_count):
+        s_i = int(round(b * n_elig / target_count))
+        e_i = max(s_i + 1, int(round((b + 1) * n_elig / target_count)))
+        bucket = eligible[s_i:e_i]
+        if chosen_indices:
+            spaced = [idx for idx in bucket if idx - chosen_indices[-1] >= 2]
+            if spaced:
+                bucket = spaced
+        if bucket:
+            chosen_indices.append(rng.choice(bucket))
+
+    global_ctx = f"{(chosen_news or {}).get('title', '')} {plan.get('hook_question', '')} {plan.get('visual_topic_en', '')}"
+    used_emojis: set[str] = set()
+    side_history: list[str] = []
+    created_count = 0
+
+    for seg_idx in chosen_indices:
+        seg = segments[seg_idx]
+        side = rng.choice(["left", "right"])
+        if len(side_history) >= 2 and side_history[-1] == side_history[-2] == side:
+            side = "right" if side == "left" else "left"
+
+        em = extract_first_emoji(seg.get("topic_emoji", ""))
+        if not em or em in used_emojis:
+            em = _pick_fallback_topic_emoji(f"{seg.get('text', '')} {global_ctx}", used_emojis)
+
+        sticker_png = TEMP_DIR / f"emoji_seg_{seg_idx:02d}.png"
+        if not render_emoji_sticker_png(em, side=side, out_png=sticker_png):
+            em = _pick_fallback_topic_emoji(global_ctx, used_emojis | {em})
+            if not render_emoji_sticker_png(em, side=side, out_png=sticker_png):
+                continue
+
+        used_emojis.add(em)
+        side_history.append(side)
+        seg["emoji_fx"] = {
+            "path": sticker_png,
+            "side": side,
+            "emoji": em,
+        }
+        created_count += 1
+
+    if created_count:
+        summary = ", ".join(
+            f"seg#{idx + 1}:{segments[idx]['emoji_fx']['emoji']}({segments[idx]['emoji_fx']['side']})"
+            for idx in chosen_indices if segments[idx].get("emoji_fx")
+        )
+        print(f"[EMOJI FX] {created_count} émojis contextuels ajoutés -> {summary}")
+    return created_count
+
+
+def _fit_rgba_sprite(
+    img: Image.Image,
+    out_path: Path,
+    box_size: int = 960,
+    max_inner: int = 925,
+    allow_upscale: bool = True,
+) -> Path:
+    alpha_mask = img.getchannel("A").point(lambda a: 255 if a > 18 else 0)
+    bbox = alpha_mask.getbbox() or img.getbbox()
     if bbox:
         img = img.crop(bbox)
-    img.thumbnail((925, 925), Image.Resampling.LANCZOS)
-    canvas = Image.new("RGBA", (960, 960), (0, 0, 0, 0))
-    cx = (960 - img.width) // 2
-    cy = 960 - img.height - 12
+
+    if allow_upscale:
+        scale = min(max_inner / max(1, img.width), max_inner / max(1, img.height))
+        nw = max(2, int(round(img.width * scale)))
+        nh = max(2, int(round(img.height * scale)))
+        img = img.resize((nw, nh), Image.Resampling.LANCZOS)
+    else:
+        img.thumbnail((max_inner, max_inner), Image.Resampling.LANCZOS)
+
+    canvas = Image.new("RGBA", (box_size, box_size), (0, 0, 0, 0))
+    cx = (box_size - img.width) // 2
+    cy = box_size - img.height - 10
     canvas.alpha_composite(img, (cx, max(0, cy)))
     canvas.save(out_path, "PNG")
     return out_path
 
 
-def remove_outer_white_bg(src_path: Path) -> Path:
-    cached = TEMP_DIR / f"sprite960_{src_path.stem}.png"
+def remove_outer_white_bg(
+    src_path: Path,
+    box_size: int = 960,
+    max_inner: int = 925,
+) -> Path:
+    cached = TEMP_DIR / f"sprite_{box_size}_{max_inner}_{src_path.stem}.png"
     if cached.exists():
         return cached
 
     img = Image.open(src_path).convert("RGBA")
-    img.thumbnail((960, 960), Image.Resampling.LANCZOS)
+    img.thumbnail((max(1080, box_size), max(1080, box_size)), Image.Resampling.LANCZOS)
     w, h = img.size
     px = img.load()
 
@@ -1103,7 +1707,7 @@ def remove_outer_white_bg(src_path: Path) -> Path:
                             elif green_corners >= 2 and a > 0 and g > max(r, b):
                                 px[nx, ny] = (r, max(r, b), b, a)
 
-    return _fit_rgba_sprite(img, cached)
+    return _fit_rgba_sprite(img, cached, box_size=box_size, max_inner=max_inner, allow_upscale=True)
 
 
 def extract_first_frame(video_path: Path, decoder_args: list[str] | None = None) -> Path:
@@ -1117,8 +1721,16 @@ def extract_first_frame(video_path: Path, decoder_args: list[str] | None = None)
     return frame_png
 
 
-def extract_clean_video_sprite(video_path: Path) -> Path:
-    cached = TEMP_DIR / f"vsprite960_{video_path.stem}.png"
+def extract_clean_video_sprite(
+    video_path: Path,
+    box_size: int = 960,
+    max_inner: int = 925,
+) -> Path:
+    """
+    Extrait et détoure à pleine résolution native la 1re frame d'une vidéo .mp4 avant recadrage
+    sur la boîte englobante, afin que les poses uniquement en .mp4 aient la même taille en cover que les .png.
+    """
+    cached = TEMP_DIR / f"vsprite_{box_size}_{max_inner}_{video_path.stem}.png"
     if cached.exists():
         return cached
 
@@ -1128,39 +1740,41 @@ def extract_clean_video_sprite(video_path: Path) -> Path:
 
     if mode in {"greenscreen", "bluescreen"}:
         rgb = Image.open(frame_png).convert("RGB")
-        rgb.thumbnail((960, 960), Image.Resampling.LANCZOS)
         outer_thr, inner_thr = calibrate_chroma_thresholds(rgb, mode=mode)
         luts = build_chroma_luts(outer_thr, inner_thr)
         rgba = key_chroma_frame_pillow(rgb, luts, mode=mode)
-        return _fit_rgba_sprite(rgba, cached)
+        return _fit_rgba_sprite(rgba, cached, box_size=box_size, max_inner=max_inner, allow_upscale=True)
 
-    return remove_outer_white_bg(frame_png)
+    return remove_outer_white_bg(frame_png, box_size=box_size, max_inner=max_inner)
 
 
 def resolve_poulpy_png(
     pose: str,
     catalog: dict[str, dict[str, list[Path]]] | None = None,
+    box_size: int = 960,
+    max_inner: int = 925,
 ) -> Path:
     cat = catalog or discover_pose_catalog()
     matched = match_available_pose(pose, cat)
     entry = cat.get(matched, {"videos": [], "images": []})
 
     if entry["images"]:
-        return remove_outer_white_bg(entry["images"][0])
+        return remove_outer_white_bg(entry["images"][0], box_size=box_size, max_inner=max_inner)
     if entry["videos"]:
-        return extract_clean_video_sprite(entry["videos"][0])
+        return extract_clean_video_sprite(entry["videos"][0], box_size=box_size, max_inner=max_inner)
 
     for item in cat.values():
         if item["images"]:
-            return remove_outer_white_bg(item["images"][0])
+            return remove_outer_white_bg(item["images"][0], box_size=box_size, max_inner=max_inner)
         if item["videos"]:
-            return extract_clean_video_sprite(item["videos"][0])
+            return extract_clean_video_sprite(item["videos"][0], box_size=box_size, max_inner=max_inner)
 
-    fallback = TEMP_DIR / "placeholder_poulpy.png"
+    fallback = TEMP_DIR / f"placeholder_poulpy_{box_size}.png"
     if not fallback.exists():
-        img = Image.new("RGBA", (960, 960), (0, 0, 0, 0))
+        img = Image.new("RGBA", (box_size, box_size), (0, 0, 0, 0))
         d = ImageDraw.Draw(img)
-        d.ellipse((110, 110, 850, 850), fill=(245, 130, 165, 255), outline=(40, 20, 30, 255), width=12)
+        m = int(box_size * 0.11)
+        d.ellipse((m, m, box_size - m, box_size - m), fill=(245, 130, 165, 255), outline=(40, 20, 30, 255), width=12)
         img.save(fallback, "PNG")
     return fallback
 
@@ -1742,14 +2356,21 @@ def build_cover(
 
     vignette = Image.new("RGBA", (1080, 1920), (0, 0, 0, 0))
     vdraw = ImageDraw.Draw(vignette)
-    for y in range(1020, 1920):
-        alpha = int(225 * ((y - 1020) / 900))
+    for y in range(880, 1920):
+        alpha = int(232 * ((y - 880) / 1040))
         vdraw.line([(0, y), (1080, y)], fill=(*bot_c, alpha))
     base = Image.alpha_composite(base, vignette)
 
-    poulpy = Image.open(resolve_poulpy_png(cover_pose, catalog)).convert("RGBA")
+    poulpy = Image.open(
+        resolve_poulpy_png(
+            cover_pose,
+            catalog,
+            box_size=COVER_POULPY_BOX,
+            max_inner=COVER_POULPY_SCALE,
+        )
+    ).convert("RGBA")
     px = (1080 - poulpy.width) // 2
-    py = 240
+    py = COVER_POULPY_Y
     base.alpha_composite(poulpy, (px, py))
 
     draw = ImageDraw.Draw(base)
@@ -1762,7 +2383,7 @@ def build_cover(
     else:
         lines = [title]
 
-    font_size = 122
+    font_size = 124
     font = resolve_font(font_size)
     while font_size > 82:
         font = resolve_font(font_size)
@@ -1771,12 +2392,12 @@ def build_cover(
             - draw.textbbox((0, 0), line, font=font, stroke_width=12)[0]
             for line in lines
         )
-        if max_w <= 940:
+        if max_w <= 950:
             break
         font_size -= 6
 
     line_step = int(font_size * 1.16)
-    y_text = 1265 if len(lines) == 2 else 1335
+    y_text = COVER_TEXT_Y_2L if len(lines) == 2 else COVER_TEXT_Y_1L
     for line in lines:
         bbox = draw.textbbox((0, 0), line, font=font, stroke_width=12)
         tw = bbox[2] - bbox[0]
@@ -2506,6 +3127,7 @@ def render_video(
         check=True,
     )
 
+    vignette_png = ensure_bg_vignette_png()
     video_clips = [cover_clip]
     audio_wavs = [cover_wav]
     pose_usage_counts: dict[str, int] = {}
@@ -2514,6 +3136,7 @@ def render_video(
         frames = seg["frames"]
         dur = seg["final_dur"]
         bg_path = seg["bg_path"]
+        bg_is_video = bool(seg.get("bg_is_video", False))
         media_path, is_video, vid_meta = resolve_poulpy_visual(
             seg.get("pose", "serieux"),
             catalog=catalog,
@@ -2521,34 +3144,54 @@ def render_video(
         )
         seg_clip = TEMP_DIR / f"seg_{i:02d}.mp4"
 
-        cam_mode = i % 4
-        if cam_mode == 0:
-            z_expr = "if(lte(on,1),1.03,min(zoom+0.0019,1.18))"
-            x_expr = "iw/2-(iw/zoom/2)"
-            y_expr = "ih/2-(ih/zoom/2)"
-        elif cam_mode == 1:
-            z_expr = "if(lte(on,1),1.17,max(zoom-0.0016,1.02))"
-            x_expr = f"(iw-iw/zoom)*(on/{frames})"
-            y_expr = "ih/2-(ih/zoom/2)"
-        elif cam_mode == 2:
-            z_expr = "if(lte(on,1),1.02,min(zoom+0.0016,1.16))"
-            x_expr = f"(iw-iw/zoom)*(1-on/{frames})"
-            y_expr = "ih/2-(ih/zoom/2)"
-        else:
-            z_expr = "if(lte(on,1),1.16,max(zoom-0.0015,1.02))"
-            x_expr = "iw/2-(iw/zoom/2)"
-            y_expr = f"(ih-ih/zoom)*(on/{frames})"
+        extra_input_args: list[str] = []
+        next_input_idx = 2
 
-        bg_chain = (
-            f"[0:v]scale=1260:2240,"
-            f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':"
-            f"d={frames}:s=1080x1920:fps=30,"
-            f"eq=contrast=1.06:saturation=1.12:brightness=-0.01[bg]"
-        )
+        if bg_is_video:
+            bg_input_args = ["-stream_loop", "-1", "-i", str(bg_path)]
+            vig_idx = next_input_idx
+            next_input_idx += 1
+            extra_input_args.extend(["-i", str(vignette_png)])
+            bg_chain = (
+                f"[0:v]setpts=PTS-STARTPTS,fps=30,"
+                f"scale=1120:1990:force_original_aspect_ratio=increase,"
+                f"crop=1080:1920,"
+                f"gblur=sigma=2.5,"
+                f"eq=contrast=1.05:saturation=1.10:brightness=-0.01[bg_raw];"
+                f"[bg_raw][{vig_idx}:v]overlay=0:0:eof_action=repeat:shortest=0[bg]"
+            )
+        else:
+            bg_input_args = ["-i", str(bg_path)]
+            cam_mode = i % 4
+            if cam_mode == 0:
+                z_expr = "if(lte(on,1),1.03,min(zoom+0.0019,1.18))"
+                x_expr = "iw/2-(iw/zoom/2)"
+                y_expr = "ih/2-(ih/zoom/2)"
+            elif cam_mode == 1:
+                z_expr = "if(lte(on,1),1.17,max(zoom-0.0016,1.02))"
+                x_expr = f"(iw-iw/zoom)*(on/{frames})"
+                y_expr = "ih/2-(ih/zoom/2)"
+            elif cam_mode == 2:
+                z_expr = "if(lte(on,1),1.02,min(zoom+0.0016,1.16))"
+                x_expr = f"(iw-iw/zoom)*(1-on/{frames})"
+                y_expr = "ih/2-(ih/zoom/2)"
+            else:
+                z_expr = "if(lte(on,1),1.16,max(zoom-0.0015,1.02))"
+                x_expr = "iw/2-(iw/zoom/2)"
+                y_expr = f"(ih-ih/zoom)*(on/{frames})"
+
+            bg_chain = (
+                f"[0:v]scale=1260:2240,"
+                f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':"
+                f"d={frames}:s=1080x1920:fps=30,"
+                f"eq=contrast=1.06:saturation=1.12:brightness=-0.01[bg]"
+            )
 
         sig_fx = seg.get("sig_fx")
-        out_label = "[vp]" if sig_fx else ",format=yuv420p[v]"
-        ov_fmt = ":format=rgb" if sig_fx else ""
+        emoji_fx = seg.get("emoji_fx")
+        has_extra_overlays = bool(sig_fx or emoji_fx)
+        out_label = "[vp]" if has_extra_overlays else ",format=yuv420p[v]"
+        ov_fmt = ":format=rgb" if has_extra_overlays else ""
 
         slide_dir = 1 if i % 2 == 0 else -1
         if is_video:
@@ -2589,29 +3232,53 @@ def render_video(
             )
             poulpy_input_args = ["-loop", "1", "-r", "30", "-i", str(media_path)]
 
-        extra_input_args: list[str] = []
+        chains = [bg_chain, p_chain, ov_chain]
+        cur_v = "[vp]"
+
         if sig_fx:
             fx_path = sig_fx["path"]
             fx_start = sig_fx["start"]
             fx_win = sig_fx["win_dur"]
             fx_src_dur = max(0.20, sig_fx["active_dur"])
             scale_ratio = fx_win / fx_src_dur
-            extra_input_args = ["-i", str(fx_path)]
+            fx_idx = next_input_idx
+            next_input_idx += 1
+            extra_input_args.extend(["-i", str(fx_path)])
+            sig_out = "[vsig]" if emoji_fx else ",format=yuv420p[v]"
             fx_chain = (
-                f"[2:v]format=rgba,"
+                f"[{fx_idx}:v]format=rgba,"
                 f"setpts='(PTS-STARTPTS)*{scale_ratio:.5f}+{fx_start:.4f}/TB',"
                 f"fps=30:start_time=0[sigfx];"
-                f"[vp][sigfx]overlay=x='(W-w)/2':y='{SIG_FX_Y}':eof_action=pass:format=rgb,"
-                f"format=yuv420p[v]"
+                f"{cur_v}[sigfx]overlay=x='(W-w)/2':y='{SIG_FX_Y}':eof_action=pass:format=rgb{sig_out}"
             )
-            vf_complex = f"{bg_chain};{p_chain};{ov_chain};{fx_chain}"
-        else:
-            vf_complex = f"{bg_chain};{p_chain};{ov_chain}"
+            chains.append(fx_chain)
+            cur_v = "[vsig]"
+
+        if emoji_fx:
+            em_path = emoji_fx["path"]
+            em_side = emoji_fx.get("side", "left")
+            em_x = EMOJI_LEFT_X if em_side == "left" else EMOJI_RIGHT_X
+            em_idx = next_input_idx
+            next_input_idx += 1
+            extra_input_args.extend(["-loop", "1", "-r", "30", "-i", str(em_path)])
+            fade_out_st = max(0.65, dur - 0.36)
+            em_chain = (
+                f"[{em_idx}:v]format=rgba,"
+                f"fade=t=in:st=0.20:d=0.18:alpha=1,"
+                f"fade=t=out:st={fade_out_st:.3f}:d=0.22:alpha=1[em];"
+                f"{cur_v}[em]overlay="
+                f"x='{em_x}+8*sin(2*PI*t/2.1)':"
+                f"y='{EMOJI_TOP_Y}+13*sin(2*PI*t/1.45)-if(lt(t,0.38),(0.38-t)*115,0)':"
+                f"shortest=1:format=rgb,format=yuv420p[v]"
+            )
+            chains.append(em_chain)
+
+        vf_complex = ";".join(chains)
 
         subprocess.run(
             [
                 "ffmpeg", "-y", "-v", "error",
-                "-i", str(bg_path),
+                *bg_input_args,
                 *poulpy_input_args,
                 *extra_input_args,
                 "-filter_complex", vf_complex,
@@ -2959,27 +3626,32 @@ async def step_generate() -> None:
 
     history = load_history()
     candidates = fetch_fresh_news(history)
-    chosen, plan = select_and_script_news(candidates, pose_catalog)
+    chosen, plan = select_and_script_news(candidates, pose_catalog, history=history)
 
     segments = [s for s in plan.get("segments", []) if s.get("text")]
     if not segments:
         raise RuntimeError("Le plan JSON généré ne contient aucun segment valide.")
     plan["segments"] = segments
+    prepare_floating_emojis(plan, chosen_news=chosen)
 
     used_bg_ids: set[str] = set()
     visual_topic_en = plan.get("visual_topic_en", "")
 
+    video_bg_count = 0
     for i, seg in enumerate(segments):
-        bg_dest = TEMP_DIR / f"bg_{i:02d}.jpg"
-        generate_bg_image(
+        bg_info = acquire_segment_background(
+            i,
             seg.get("bg_prompt", "wide 3D news environment, no people, no text"),
             seg.get("bg_query", "news"),
             visual_topic_en,
             plan.get("theme_color", "red_fire"),
-            bg_dest,
             used_ids=used_bg_ids,
         )
-        seg["bg_path"] = bg_dest
+        seg["bg_path"] = bg_info["path"]
+        seg["bg_is_video"] = bg_info["is_video"]
+        seg["bg_cover_path"] = bg_info["cover_path"]
+        if bg_info["is_video"]:
+            video_bg_count += 1
 
         wav_dest = TEMP_DIR / f"voice_{i:02d}.wav"
         word_timings = await prepare_segment_voice(i, seg["text"], wav_dest)
@@ -2987,6 +3659,8 @@ async def step_generate() -> None:
         seg["wav_path"] = wav_dest
         seg["word_timings"] = word_timings
         seg["audio_dur"] = probe_duration(wav_dest)
+
+    print(f"[BG SUMMARY] {video_bg_count}/{len(segments)} segments en vidéo B-roll animée (mode={BG_MEDIA_MODE}).")
 
     n_segs = len(segments)
     first_seg_has_sig = any(w.get("is_sig") for w in segments[0]["word_timings"])
@@ -3072,7 +3746,7 @@ async def step_generate() -> None:
 
     cover_out = OUTPUT_DIR / "cover.png"
     build_cover(
-        segments[0]["bg_path"],
+        segments[0].get("bg_cover_path", segments[0]["bg_path"]),
         plan.get("cover_title", "FLASH ACTU"),
         plan.get("theme_color", "red_fire"),
         plan.get("cover_pose", "choque"),
@@ -3108,6 +3782,7 @@ async def step_generate() -> None:
                     "title": chosen["title"],
                     "url": chosen["url"],
                     "topic_slug": chosen["topic_slug"],
+                    "cover_pose": plan.get("cover_pose", ""),
                 },
             },
             ensure_ascii=False,
