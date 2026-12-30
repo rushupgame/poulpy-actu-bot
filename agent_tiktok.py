@@ -562,7 +562,7 @@ def save_history(history: list, item: dict) -> None:
     HISTORY_PATH.parent.mkdir(parents=True, exist_ok=True)
     history.append(item)
     HISTORY_PATH.write_text(
-        json.dumps(history[-60:], ensure_ascii=False, indent=2),
+        json.dumps(history[-90:], ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
 
@@ -625,10 +625,16 @@ def fetch_fresh_news(history: list) -> list:
 
     fresh = collect(max_age_minutes=90)
     if len(fresh) < 4:
-        print("[RSS] Heure creuse détectée, élargissement à 240 minutes.")
+        print("[RSS] Heure creuse détectée, élargissement à 240 minutes (4h).")
         fresh = collect(max_age_minutes=240)
+    if len(fresh) < 2:
+        print("[RSS] Matinée/week-end calme, élargissement à 720 minutes (12h).")
+        fresh = collect(max_age_minutes=720)
     if not fresh:
-        raise RuntimeError("Aucune actualité récente non traitée trouvée dans les flux RSS.")
+        print("[RSS] Dernier filet de sécurité : élargissement à 1440 minutes (24h, hors sujets déjà traités).")
+        fresh = collect(max_age_minutes=1440)
+    if not fresh:
+        raise RuntimeError("Aucune actualité récente non traitée trouvée dans les flux RSS sur 24h.")
     return fresh[:18]
 
 
@@ -3407,67 +3413,203 @@ def render_video(
         )
 
 
-def wait_for_public_url(url: str, retries: int = 10, delay_sec: int = 3) -> None:
+def format_tiktok_caption(caption: str, max_hashtags: int = 5, max_chars: int = 2150) -> str:
+    """
+    Adapte la description aux règles TikTok / Buffer :
+    - Maximum 5 hashtags (conserve #poulpytexplique en priorité si présent).
+    - Maximum 2150 caractères (plafond TikTok Buffer = 2200).
+    """
+    raw = (caption or "").strip()
+    if not raw:
+        return "#poulpytexplique"
+
+    tags_found = re.findall(r"#\w+", raw, flags=re.UNICODE)
+    if len(tags_found) > max_hashtags:
+        kept: list[str] = []
+        for t in tags_found:
+            if t.lower() == "#poulpytexplique" and t.lower() not in {k.lower() for k in kept}:
+                kept.append(t)
+        for t in tags_found:
+            if len(kept) >= max_hashtags:
+                break
+            if t.lower() not in {k.lower() for k in kept}:
+                kept.append(t)
+
+        kept_low = {k.lower() for k in kept}
+        seen_low: set[str] = set()
+
+        def _filter_tag(match: re.Match) -> str:
+            tag = match.group(0)
+            low = tag.lower()
+            if low in kept_low and low not in seen_low:
+                seen_low.add(low)
+                return tag
+            return ""
+
+        raw = re.sub(r"#\w+", _filter_tag, raw, flags=re.UNICODE)
+        raw = re.sub(r"[ \t]{2,}", " ", raw)
+        raw = re.sub(r"\n{3,}", "\n\n", raw).strip()
+
+    return raw[:max_chars].strip()
+
+
+def wait_for_public_url(url: str, retries: int = 20, delay_sec: int = 3) -> None:
+    """Attend jusqu'à 60s que le CDN raw.githubusercontent.com serve bien la vidéo (200/206)."""
     for attempt in range(1, retries + 1):
         try:
             r = requests.head(url, allow_redirects=True, timeout=15)
             if r.status_code == 200:
                 print(f"[GITHUB RAW] URL vidéo accessible (200 OK) : {url}")
                 return
+            if r.status_code in (403, 404, 405):
+                rg = requests.get(
+                    url,
+                    headers={"Range": "bytes=0-1023"},
+                    allow_redirects=True,
+                    stream=True,
+                    timeout=15,
+                )
+                rg.close()
+                if rg.status_code in (200, 206):
+                    print(f"[GITHUB RAW] URL vidéo accessible via GET Range ({rg.status_code}) : {url}")
+                    return
             print(f"[GITHUB RAW] Tentative {attempt}/{retries} -> HTTP {r.status_code}")
         except Exception as exc:
             print(f"[GITHUB RAW] Tentative {attempt}/{retries} -> {exc}")
         time.sleep(delay_sec)
     raise RuntimeError(
-        f"L'URL publique {url} reste inaccessible. Vérifie que le dépôt GitHub est bien en mode Public."
+        f"L'URL publique {url} reste inaccessible après {retries * delay_sec}s. "
+        "Vérifie que le dépôt GitHub est bien en mode Public."
     )
 
 
-def try_upload_buffer_hosted_asset(graphql_url: str, token: str, video_url: str) -> str:
-    org_resp = requests.post(
-        graphql_url,
-        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
-        json={"query": "query { account { organizations { id } } }"},
-        timeout=20,
-    )
-    if org_resp.status_code != 200:
-        return ""
-    orgs = (((org_resp.json().get("data") or {}).get("account") or {}).get("organizations")) or []
-    if not orgs or not orgs[0].get("id"):
-        return ""
-    org_id = orgs[0]["id"]
+def inspect_buffer_account(graphql_url: str, token: str, target_channel_id: str = "") -> str:
+    """
+    Récupère l'organizationId Buffer et vérifie optionnellement la présence du canal TikTok cible.
+    """
+    rich_query = """
+    query {
+      account {
+        organizations {
+          id
+          channels {
+            id
+            name
+            service
+          }
+        }
+      }
+    }
+    """
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+    try:
+        resp = requests.post(graphql_url, headers=headers, json={"query": rich_query}, timeout=20)
+        if resp.status_code == 200:
+            data = (resp.json() or {}).get("data") or {}
+            orgs = ((data.get("account") or {}).get("organizations")) or []
+            if orgs:
+                all_channels = []
+                matched_org_id = orgs[0].get("id", "")
+                for org in orgs:
+                    oid = org.get("id", "")
+                    for ch in org.get("channels") or []:
+                        all_channels.append((oid, ch))
+                        if target_channel_id and ch.get("id") == target_channel_id:
+                            matched_org_id = oid
+                if all_channels:
+                    summary = ", ".join(
+                        f"{ch.get('service')}:{ch.get('name')} (id={ch.get('id')})"
+                        for _, ch in all_channels
+                    )
+                    print(f"[BUFFER ACCOUNT] Canaux détectés sur le compte -> {summary}")
+                    if target_channel_id and not any(ch.get("id") == target_channel_id for _, ch in all_channels):
+                        print(
+                            f"[BUFFER WARNING] BUFFER_CHANNEL_ID='{target_channel_id}' ne figure pas dans la liste "
+                            "ci-dessus ! Vérifie l'ID du canal TikTok dans tes Secrets GitHub."
+                        )
+                if matched_org_id:
+                    return matched_org_id
+    except Exception:
+        pass
 
-    up_resp = requests.post(
-        "https://uploads.buffer.com/uploads/url",
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-            "Prefer": "wait=55",
-        },
-        json={
-            "url": video_url,
-            "metadata": {
-                "filename": Path(video_url).name,
-                "organizationId": org_id,
+    # Repli minimal si le sous-champ channels n'est pas exposé sur ce schéma
+    try:
+        min_resp = requests.post(
+            graphql_url,
+            headers=headers,
+            json={"query": "query { account { organizations { id } } }"},
+            timeout=20,
+        )
+        if min_resp.status_code == 200:
+            orgs = (((min_resp.json().get("data") or {}).get("account") or {}).get("organizations")) or []
+            if orgs and orgs[0].get("id"):
+                return orgs[0]["id"]
+    except Exception:
+        pass
+    return ""
+
+
+def try_upload_buffer_hosted_asset(
+    graphql_url: str,
+    token: str,
+    video_url: str,
+    channel_id: str = "",
+) -> str:
+    """
+    Transfère la vidéo sur le stockage officiel Buffer (https://uploads.buffer.com/uploads/url)
+    et retourne son asset id. Recommandé par Buffer depuis déc. 2026 pour fiabiliser TikTok.
+    """
+    org_id = inspect_buffer_account(graphql_url, token, target_channel_id=channel_id)
+    if not org_id:
+        print("[BUFFER UPLOAD] Impossible de lire organizationId, passage aux formats de secours.")
+        return ""
+
+    try:
+        up_resp = requests.post(
+            "https://uploads.buffer.com/uploads/url",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+                "Prefer": "wait=60",
             },
-        },
-        timeout=70,
-    )
+            json={
+                "url": video_url,
+                "metadata": {
+                    "filename": Path(video_url).name,
+                    "organizationId": org_id,
+                },
+            },
+            timeout=75,
+        )
+    except Exception as exc:
+        print(f"[BUFFER UPLOAD] Avertissement réseau uploads.buffer.com ({exc}), repli URL...")
+        return ""
+
     if up_resp.status_code in (200, 201):
         asset_id = (up_resp.json() or {}).get("id", "")
         if asset_id:
-            print(f"[BUFFER UPLOAD] Vidéo pré-hébergée sur Buffer (id={asset_id})")
+            print(f"[BUFFER UPLOAD] Vidéo hébergée sur Buffer avec succès (id={asset_id})")
             return asset_id
     elif up_resp.status_code == 202:
         asset_id = (up_resp.json() or {}).get("id", "")
         if asset_id:
-            time.sleep(10)
+            print(f"[BUFFER UPLOAD] Téléchargement Buffer en cours (202, id={asset_id}), pause 12s...")
+            time.sleep(12)
             return asset_id
+    elif up_resp.status_code in (401, 403):
+        print(
+            f"[BUFFER UPLOAD] Code {up_resp.status_code} sur uploads.buffer.com : ta clé BUFFER_ACCESS_TOKEN "
+            "n'a probablement pas encore le scope 'assets:write' (clé créée avant déc. 2026). "
+            "Régénère une nouvelle clé sur https://publish.buffer.com/settings/api. Repli sur URL directe..."
+        )
+    else:
+        print(f"[BUFFER UPLOAD] Réponse {up_resp.status_code}: {up_resp.text[:200]} -> repli sur URL directe...")
     return ""
 
 
 def publish_via_buffer(video_url: str, cover_url: str, caption: str) -> None:
     wait_for_public_url(video_url)
+    clean_caption = format_tiktok_caption(caption, max_hashtags=5, max_chars=2150)
 
     webhook_url = os.getenv("BUFFER_WEBHOOK_URL", "").strip()
     token = os.getenv("BUFFER_ACCESS_TOKEN", "").strip()
@@ -3480,7 +3622,7 @@ def publish_via_buffer(video_url: str, cover_url: str, caption: str) -> None:
             webhook_url,
             json={
                 "channel_id": channel_id,
-                "caption": caption[:2150],
+                "caption": clean_caption,
                 "video_url": video_url,
                 "cover_url": cover_url,
             },
@@ -3501,7 +3643,7 @@ def publish_via_buffer(video_url: str, cover_url: str, caption: str) -> None:
             data={
                 "access_token": token,
                 "profile_ids[]": channel_id,
-                "text": caption[:2150],
+                "text": clean_caption,
                 "media[video]": video_url,
                 "media[thumbnail]": cover_url,
                 "now": "true" if post_mode == "shareNow" else "false",
@@ -3522,6 +3664,7 @@ def publish_via_buffer(video_url: str, cover_url: str, caption: str) -> None:
           post {
             id
             status
+            dueAt
           }
         }
         ... on MutationError {
@@ -3531,78 +3674,101 @@ def publish_via_buffer(video_url: str, cover_url: str, caption: str) -> None:
     }
     """
 
-    asset_candidates = [
-        {"video": {"url": video_url, "metadata": {"thumbnailOffset": 0}}},
-        {"video": {"url": video_url}},
+    # 1. Méthode officielle Buffer (déc. 2026+) : pré-hébergement sur uploads.buffer.com -> attachement par id
+    asset_candidates: list = []
+    hosted_id = try_upload_buffer_hosted_asset(graphql_url, token, video_url, channel_id=channel_id)
+    if hosted_id:
+        asset_candidates.extend([
+            [{"video": {"id": hosted_id, "metadata": {"thumbnailOffset": 0}}}],
+            [{"video": {"id": hosted_id}}],
+            {"video": {"id": hosted_id, "metadata": {"thumbnailOffset": 0}}},
+        ])
+
+    # 2. Formats de secours par URL publique (compatibilité clés API antérieures à déc. 2026)
+    asset_candidates.extend([
         [{"video": {"url": video_url, "metadata": {"thumbnailOffset": 0}}}],
         [{"video": {"url": video_url}}],
-    ]
+        {"video": {"url": video_url, "metadata": {"thumbnailOffset": 0}}},
+        {"video": {"url": video_url}},
+    ])
 
     last_error = None
-    tried_hosted_upload = False
 
-    idx = 0
-    while idx < len(asset_candidates):
-        assets_payload = asset_candidates[idx]
-        idx += 1
-
-        variables = {
-            "input": {
-                "channelId": channel_id,
-                "text": caption[:2150],
-                "schedulingType": "automatic",
-                "mode": post_mode,
-                "assets": assets_payload,
+    for idx, assets_payload in enumerate(asset_candidates, start=1):
+        for attempt_ready in range(2):
+            variables = {
+                "input": {
+                    "channelId": channel_id,
+                    "text": clean_caption,
+                    "schedulingType": "automatic",
+                    "mode": post_mode,
+                    "assets": assets_payload,
+                }
             }
-        }
-        resp = requests.post(
-            graphql_url,
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Content-Type": "application/json",
-            },
-            json={"query": mutation, "variables": variables},
-            timeout=60,
-        )
-
-        try:
-            payload = resp.json()
-        except Exception:
-            payload = {}
-
-        if payload.get("errors"):
-            last_error = payload["errors"]
-            print(f"[BUFFER GRAPHQL] Format #{idx} refusé par le schéma : {last_error}")
-            continue
-
-        if resp.status_code >= 400:
-            raise RuntimeError(f"[BUFFER GRAPHQL] HTTP {resp.status_code}: {resp.text}")
-
-        result = (payload.get("data") or {}).get("createPost") or {}
-        typename = result.get("__typename", "")
-
-        if typename == "PostActionSuccess" and result.get("post"):
-            print(
-                f"[BUFFER GRAPHQL] Post créé avec succès sur le canal ...{channel_id[-6:]} "
-                f"(mode={post_mode}) : {result['post']}"
+            resp = requests.post(
+                graphql_url,
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Content-Type": "application/json",
+                },
+                json={"query": mutation, "variables": variables},
+                timeout=60,
             )
-            return
 
-        err_msg = result.get("message") or str(result)
-        last_error = f"{typename}: {err_msg}"
-        print(f"[BUFFER GRAPHQL] Essai #{idx} refusé ({last_error})")
+            try:
+                payload = resp.json()
+            except Exception:
+                payload = {}
 
-        if typename in {"LimitReachedError", "UnauthorizedError"}:
-            raise RuntimeError(f"[BUFFER GRAPHQL] Blocage compte Buffer -> {last_error}")
+            if payload.get("errors"):
+                last_error = payload["errors"]
+                print(f"[BUFFER GRAPHQL] Format #{idx} refusé par le schéma : {last_error}")
+                break
 
-        if not tried_hosted_upload and idx == len(asset_candidates):
-            tried_hosted_upload = True
-            hosted_id = try_upload_buffer_hosted_asset(graphql_url, token, video_url)
-            if hosted_id:
-                asset_candidates.append({"video": {"id": hosted_id, "metadata": {"thumbnailOffset": 0}}})
-                asset_candidates.append([{"video": {"id": hosted_id, "metadata": {"thumbnailOffset": 0}}}])
+            if resp.status_code >= 400:
+                last_error = f"HTTP {resp.status_code}: {resp.text[:240]}"
+                print(f"[BUFFER GRAPHQL] Erreur HTTP sur format #{idx} ({last_error})")
+                break
+
+            result = (payload.get("data") or {}).get("createPost") or {}
+            typename = result.get("__typename", "")
+
+            if typename == "PostActionSuccess" and result.get("post"):
+                post_obj = result["post"]
+                print(
+                    f"[BUFFER GRAPHQL] Post envoyé avec succès sur le canal ...{channel_id[-6:]} "
+                    f"(schedulingType=automatic, mode={post_mode}) : {post_obj}"
+                )
+                return
+
+            err_msg = result.get("message") or str(result)
+            last_error = f"{typename}: {err_msg}"
+
+            # Si l'asset vidéo 202 finit encore de générer sa miniature côté Buffer, on attend 10s et on réessaie
+            if attempt_ready == 0 and hosted_id and any(w in err_msg.lower() for w in ("processing", "ready", "pending", "download")):
+                print(f"[BUFFER GRAPHQL] Média encore en traitement chez Buffer ({err_msg}), nouvel essai dans 10s...")
+                time.sleep(10)
+                continue
+
+            print(f"[BUFFER GRAPHQL] Essai #{idx} refusé ({last_error})")
+            if typename in {"LimitReachedError", "UnauthorizedError"}:
+                raise RuntimeError(f"[BUFFER GRAPHQL] Blocage compte Buffer -> {last_error}")
+            break
 
     raise RuntimeError(f"[BUFFER GRAPHQL] Échec de création du post Buffer. Dernière erreur : {last_error}")
+
+
+def step_check_buffer() -> None:
+    """Vérifie la validité de BUFFER_ACCESS_TOKEN et BUFFER_CHANNEL_ID sans générer de vidéo."""
+    token = os.getenv("BUFFER_ACCESS_TOKEN", "").strip()
+    channel_id = os.getenv("BUFFER_CHANNEL_ID", "").strip()
+    graphql_url = os.getenv("BUFFER_API_URL", "https://api.buffer.com").strip()
+    if not token:
+        raise RuntimeError("BUFFER_ACCESS_TOKEN est vide.")
+    org_id = inspect_buffer_account(graphql_url, token, target_channel_id=channel_id)
+    if not org_id:
+        raise RuntimeError("Impossible d'authentifier BUFFER_ACCESS_TOKEN auprès de https://api.buffer.com.")
+    print(f"[OK] Connexion Buffer GraphQL opérationnelle (organizationId={org_id}).")
 
 
 async def step_generate() -> None:
@@ -3666,7 +3832,6 @@ async def step_generate() -> None:
     first_seg_has_sig = any(w.get("is_sig") for w in segments[0]["word_timings"])
     use_sig_fx_seg0 = bool(sig_fx_info and first_seg_has_sig)
 
-    # Laisse 0.22s en fin de Segment 1 lorsque l'animation 3D "Poulpy t'explique !" conclut par son éclat
     seg0_tail = 0.22 if use_sig_fx_seg0 else 0.12
     base_pauses = [seg0_tail if idx == 0 else (0.38 if idx == n_segs - 1 else 0.15) for idx in range(n_segs)]
     est_total = COVER_INTRO_SEC + sum(s["audio_dur"] for s in segments) + sum(base_pauses)
@@ -3711,7 +3876,6 @@ async def step_generate() -> None:
                 "win_dur": max(0.65, fx_end - fx_start),
             }
 
-        # Remplace le sous-titre texte "POULPY T'EXPLIQUE !" par la vidéo 3D détourée sur le Segment 1
         grouped = group_words_for_tiktok(wt, include_sig=not is_seg0_with_video_sig)
 
         for k, grp in enumerate(grouped):
@@ -3760,7 +3924,7 @@ async def step_generate() -> None:
     final_video = OUTPUT_DIR / "final_poulpy.mp4"
     render_video(plan, ass_path, final_video, catalog=pose_catalog)
 
-    caption_text = plan.get("caption_seo", chosen["title"])
+    caption_text = format_tiktok_caption(plan.get("caption_seo", chosen["title"]))
     (OUTPUT_DIR / "caption.txt").write_text(caption_text, encoding="utf-8")
 
     ts = int(time.time())
@@ -3819,9 +3983,9 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Agent TikTok Poulpy t'explique -> Buffer")
     parser.add_argument(
         "--step",
-        choices=["generate", "publish"],
+        choices=["generate", "publish", "check-buffer"],
         default="generate",
-        help="'generate' fabrique la vidéo ; 'publish' envoie l'URL GitHub à Buffer.",
+        help="'generate' fabrique la vidéo ; 'publish' l'envoie à Buffer ; 'check-buffer' teste la clé Buffer.",
     )
     return parser.parse_args()
 
@@ -3832,3 +3996,5 @@ if __name__ == "__main__":
         asyncio.run(step_generate())
     elif args.step == "publish":
         step_publish()
+    elif args.step == "check-buffer":
+        step_check_buffer()
