@@ -56,7 +56,7 @@ jobs:
           BUFFER_ACCESS_TOKEN: ${{ secrets.BUFFER_ACCESS_TOKEN }}
           BUFFER_CHANNEL_ID: ${{ secrets.BUFFER_CHANNEL_ID }}
         run: |
-          pip install requests
+          pip install -r requirements.txt
           python agent_tiktok.py --step check-buffer
 
       - name: Installer FFmpeg, les polices et les librairies Python
