@@ -66,6 +66,20 @@ TINY_FR_WORDS = {
     "tu", "un", "va", "vu", "y",
 }
 
+HOOK_STOPWORDS = TINY_FR_WORDS | {
+    "les", "des", "aux", "ces", "ses", "mes", "tes", "nos", "vos", "leur", "leurs",
+    "une", "dans", "pour", "avec", "sans", "sous", "vers", "chez", "par", "sur",
+    "que", "qui", "quoi", "dont", "quand", "comment", "pourquoi", "est", "sont",
+    "ont", "fait", "faire", "plus", "moins", "tres", "très", "tout", "tous", "toute",
+    "cette", "cet", "comme", "mais", "donc", "alors", "encore", "deja", "déjà",
+}
+
+INTERROGATIVE_PREFIXES = (
+    "pourquoi ", "comment ", "quand ", "combien ", "qui ", "quel ", "quelle ",
+    "quels ", "quelles ", "où ", "ou ", "est-ce ", "qu'est-ce ", "qu’est-ce ",
+    "faut-il ", "peut-on ", "va-t-on ", "vas-tu ", "as-tu ", "avez-vous ",
+)
+
 # Guide sémantique automatique pour toutes les poses connues (et détection auto de toute nouvelle pose)
 KNOWN_POSE_GUIDES = {
     "choque": "alerte forte, record, phénomène spectaculaire, annonce choc ou statistique sidérante",
@@ -291,6 +305,93 @@ def diversify_segment_poses(plan: dict, catalog: dict[str, dict[str, list[Path]]
         seg["pose"] = pose
         counts[pose] = counts.get(pose, 0) + 1
         prev_pose = pose
+
+
+def _clean_hook_sentence(raw_hook: str) -> str:
+    """Nettoie une phrase d'accroche (retire émojis initiaux, hashtags et 'Poulpy t'explique')."""
+    txt = (raw_hook or "").strip()
+    txt = re.sub(r"\s*#\S+", "", txt).strip()
+    txt = re.sub(r"^[^\wÀ-ÿ«\"']+", "", txt).strip()
+    txt = re.sub(r"\s*poulpy\s+t['’]explique\s*[!?.…]*\s*$", "", txt, flags=re.IGNORECASE).strip()
+    if not txt:
+        return ""
+
+    low = txt.lower()
+    is_question = low.startswith(INTERROGATIVE_PREFIXES) or "?" in txt
+    txt = txt.rstrip(" .,:;!?\t")
+    if not txt:
+        return ""
+    return f"{txt} ?" if is_question else f"{txt} !"
+
+
+def _pick_strong_highlight_word(hook_sentence: str, current_hi: str) -> str:
+    """Vérifie que highlight_word figure bien dans l'accroche finale, sinon choisit le mot fort principal."""
+    tokens = [re.sub(r"^[^\wÀ-ÿ]+|[^\wÀ-ÿ]+$", "", w) for w in hook_sentence.split()]
+    tokens = [t for t in tokens if t]
+    cur_clean = re.sub(r"\W+", "", (current_hi or "").lower())
+
+    for t in tokens:
+        if cur_clean and re.sub(r"\W+", "", t.lower()) == cur_clean:
+            return t
+
+    candidates = [
+        t for t in tokens
+        if t.lower() not in HOOK_STOPWORDS and t.lower() not in {"poulpy", "explique"}
+    ]
+    if candidates:
+        return max(candidates, key=len)
+    return tokens[0] if tokens else ""
+
+
+def synchronize_hook_and_caption(plan: dict) -> None:
+    """
+    Aligne l'intro parlée du Segment 1 sur la meilleure accroche grand public ('hook_question'
+    ou 1re ligne de 'caption_seo') pour que la vidéo démarre par une question/phrase aussi claire
+    et immédiate qu'un titre viral TikTok, suivie de 'Poulpy t'explique !'.
+    """
+    segments = plan.get("segments") or []
+    if not segments:
+        return
+
+    caption_raw = (plan.get("caption_seo") or "").strip()
+    caption_lines = [ln.strip() for ln in caption_raw.splitlines()]
+    first_caption_line = next((ln for ln in caption_lines if ln), "")
+
+    hook_from_field = _clean_hook_sentence(plan.get("hook_question", ""))
+    hook_from_caption = _clean_hook_sentence(first_caption_line)
+    hook_from_seg0 = _clean_hook_sentence(segments[0].get("text", ""))
+
+    # Priorité au champ dédié hook_question (placé en tête du JSON), sinon à la 1re ligne de caption_seo
+    chosen_hook = ""
+    for candidate in (hook_from_field, hook_from_caption, hook_from_seg0):
+        wc = len(candidate.split())
+        if 4 <= wc <= 15:
+            chosen_hook = candidate
+            break
+    if not chosen_hook:
+        chosen_hook = hook_from_field or hook_from_caption or hook_from_seg0
+
+    if not chosen_hook:
+        return
+
+    plan["hook_question"] = chosen_hook
+    segments[0]["text"] = f"{chosen_hook} Poulpy t'explique !"
+    segments[0]["highlight_word"] = _pick_strong_highlight_word(
+        chosen_hook,
+        segments[0].get("highlight_word", ""),
+    )
+
+    # Si caption_seo est présent, assure que sa 1re ligne garde aussi une accroche claire avec émoji
+    if caption_raw:
+        raw_lines = caption_raw.splitlines()
+        for idx_ln, ln in enumerate(raw_lines):
+            if ln.strip():
+                lead_emoji_match = re.match(r"^([^\wÀ-ÿ«\"']+)", ln.strip())
+                emoji_prefix = lead_emoji_match.group(1).strip() if lead_emoji_match else "🚨"
+                if not hook_from_caption or len(hook_from_caption.split()) < 4:
+                    raw_lines[idx_ln] = f"{emoji_prefix} {chosen_hook}"
+                    plan["caption_seo"] = "\n".join(raw_lines)
+                break
 
 
 def load_history() -> list:
@@ -638,42 +739,47 @@ def select_and_script_news(
 Génère en JSON strict le paquet de production d'une vidéo TikTok 'Poulpy t'explique' de 1 minute 08 à 1 minute 14 (~245 à 265 mots parlés au total, rythme dynamique sans blanc mort).
 Règles impératives :
 1. FIDÉLITÉ & ZÉRO RÉPÉTITION : utilise UNIQUEMENT les faits présents dans la source fournie (n'invente aucun chiffre). INTERDICTION de répéter deux fois la même statistique ou la même idée reformulée ailleurs dans la vidéo.
-2. ATTAQUE ULTRA-CLAIRE & FLUIDITÉ ORALE :
-   - Le TOUT PREMIER MOT du Segment 1 doit être un mot français percutant, franc et impossible à confondre à l'oreille (ex: "Pourquoi...", "Comment...", "Attention,", "Alerte :", "Depuis...", "Record :"). Évite de commencer par "Les" suivi d'un mot complexe en "s/c" ("Les cyber...") qui crée une liaison floue.
-   - Français naturel irréprochable, tutoiement ("tu"), maximum 2 connecteurs parlés sur toute la vidéo (ne cumule pas "En gros", "Concrètement", "Le truc", "Résultat").
+2. ACCROCHE D'OUVERTURE LIMPIDE ("hook_question", générée EN PREMIER dans le JSON) :
+   - C'est la toute première phrase entendue dans la vidéo (juste avant "Poulpy t'explique !") ET l'accroche de la description TikTok.
+   - Elle doit être AUSSI CLAIRE, SIMPLE ET GRAND PUBLIC qu'un excellent titre TikTok (ex: "Pourquoi les cyberattaques explosent en fin d'année ?", "Pourquoi les billets de train augmentent encore cet hiver ?", "Comment des pirates ont ciblé Fnac, Ikea et le PSG ?").
+   - SUJET EXPLICITE OBLIGATOIRE : nomme clairement le vrai sujet concret dès les premiers mots (ex: dis "les cyberattaques", jamais un mot vague ou tronqué comme "une attaque", "ce phénomène" ou "cette mesure").
+   - ENJEU GLOBAL & ZÉRO ÉNIGME : pose la grande question centrale de l'actu ("Pourquoi...", "Comment...", "Qu'est-ce qui...") en 7 à 11 mots simples, sans émoji et sans écrire "Poulpy t'explique" dedans. INTERDICTION de démarrer par une sous-statistique abstraite ou une expression floue/calquée de l'anglais (ex: INTERDIT d'écrire "le coût d'une attaque chute à deux chiffres"). N'importe qui doit comprendre le sujet en 1 seconde sans contexte.
+3. VULGARISATION GRAND PUBLIC & FLUIDITÉ ORALE :
+   - Traduis systématiquement le jargon technique ou les anglicismes de l'article en français courant immédiat (ex: dis "piratages de sites" au lieu de "défaçages", "logiciels d'attaque" au lieu de "cadres offensifs", "experts en cybersécurité" au lieu d'acronymes obscurs).
+   - Français naturel irréprochable, tutoiement ("tu"), maximum 2 connecteurs parlés sur toute la vidéo.
    - Arrondis les décimales lourdes à l'oral (ex: "près de 32 pour cent"). Écris les nombres en chiffres suivis de "pour cent", "euros" ou "dollars" en toutes lettres (ex: "60 pour cent", "50 euros").
-   - Évite tout jargon anglais obscur ou acronyme imprononçable en français.
-3. PROGRESSION NARRATIVE EN 15 SEGMENTS :
-   - Segment 1 (HOOK ÉCLAIR, 8 à 11 mots max) : question ou constat choc ultra-clair qui se termine exactement par "Poulpy t'explique !"
+4. PROGRESSION NARRATIVE EN 15 SEGMENTS :
+   - Segment 1 : reprend EXACTEMENT "hook_question" suivi de " Poulpy t'explique !"
    - Segments 2 à 4 (~17 à 19 mots par segment) : ce qui vient de se passer concrètement (qui, quoi, où, quand).
-   - Segments 5 à 9 (~17 à 19 mots par segment) : comment ça marche, la cause précise et le contexte expliqués simplement.
+   - Segments 5 à 9 (~17 à 19 mots par segment) : comment ça marche, la cause précise et le contexte expliqués simplement sans jargon.
    - Segments 10 à 12 (~17 à 19 mots par segment) : les chiffres clés (cités une seule fois), exemples concrets ou coulisses.
-   - Segments 13 à 14 (~17 à 19 mots par segment) : ce que ça change concrètement pour nous ou pour la suite.
-   - Segment 15 (~14 à 16 mots) : question ouverte tranchée pour déclencher le débat en commentaires.
-4. "cover_title" : 2 ou 3 mots COURTS EN FRANÇAIS et EN MAJUSCULES sans émoji (ex: "ALERTE CYBER", "PRIX DU TRAIN", "KILAUEA EN FEU").
-5. "theme_color" : une valeur parmi ["red_fire", "emerald_green", "neon_purple", "steel_blue"].
-6. "visual_topic_en" : le sujet visuel concret global de la vidéo en 2 ou 3 mots anglais (ex: "cybersecurity server datacenter", "high speed train").
-7. VARIÉTÉ & COHÉRENCE DES POSES ("cover_pose" et chaque "pose" de segment, exactement parmi {poses_json_list}) :
+   - Segments 13 à 14 (~17 à 19 mots par segment) : ce que ça change concrètement pour nous au quotidien.
+   - Segment 15 (~13 à 16 mots) : question simple, directe et proche du quotidien des gens pour donner envie de répondre en commentaire (ex: "Et toi, tu as déjà été ciblé par une arnaque ou un piratage ? Dis-le en commentaire !").
+5. "cover_title" : 2 ou 3 mots COURTS EN FRANÇAIS et EN MAJUSCULES sans émoji (ex: "ALERTE CYBER", "PRIX DU TRAIN", "KILAUEA EN FEU").
+6. "theme_color" : une valeur parmi ["red_fire", "emerald_green", "neon_purple", "steel_blue"].
+7. "visual_topic_en" : le sujet visuel concret global de la vidéo en 2 ou 3 mots anglais physiques (ex: "server room datacenter", "high speed train").
+8. VARIÉTÉ & COHÉRENCE DES POSES ("cover_pose" et chaque "pose" de segment, exactement parmi {poses_json_list}) :
 {pose_rules_block}
    Exploite toute la palette d'expressions disponible : ne mets jamais deux fois la même pose d'affilée et évite de réutiliser une pose plus de 2 fois dans la vidéo.
-8. "highlight_word" : 1 mot fort présent exactement dans "text" du segment à mettre en valeur.
-9. "bg_prompt" : décor grand angle en anglais (10 à 14 mots) différent à chaque segment, lié au sujet, SANS aucun humain ni silhouette, SANS texte ni poulpe (ex: "wide shot of glowing server racks inside dark modern datacenter, blue neon, no people, no text").
-10. "bg_query" : 3 mots anglais concrets et VARIÉS d'un segment à l'autre décrivant un objet/lieu du sujet sans humain (ex: "server room cables", "digital circuit board", "network fiber optic").
+9. "highlight_word" : 1 mot fort présent exactement dans "text" du segment à mettre en valeur.
+10. "bg_prompt" : décor grand angle en anglais (10 à 14 mots) différent à chaque segment, lié au sujet, SANS aucun humain ni silhouette, SANS texte ni poulpe (ex: "wide shot of glowing server racks inside dark modern datacenter, blue neon, no people, no text").
+11. "bg_query" : 3 mots anglais d'OBJETS OU LIEUX PHYSIQUES CONCRETS liés au sujet (ex: "server room cables", "laptop padlock screen", "keyboard circuit board" — JAMAIS de mots abstraits comme "vulnerability", "protection", "dynamic" ou "question").
 
 Format JSON attendu :
 {{
-  "cover_title": "FIN DES TICKETS",
-  "theme_color": "emerald_green",
+  "hook_question": "Pourquoi les cyberattaques explosent partout en fin d'année ?",
+  "cover_title": "ALERTE CYBER",
+  "theme_color": "steel_blue",
   "cover_pose": "{sample_hook_pose}",
-  "visual_topic_en": "supermarket receipt checkout",
-  "caption_seo": "Accroche SEO...\\n\\n📌 Ce qu'il faut retenir :\\n• Point 1\\n• Point 2\\n• Point 3\\n\\nSource : ...\\nTu trouves ça logique ou abusé ? 👇\\n\\n#poulpytexplique #actualites #decryptage #france #info",
+  "visual_topic_en": "datacenter server cybersecurity",
+  "caption_seo": "🚨 Pourquoi les cyberattaques explosent partout en fin d'année ?\\n\\n📌 Ce qu'il faut retenir :\\n• Point 1\\n• Point 2\\n• Point 3\\n\\nSource : ...\\nTu as déjà été ciblé ? Dis-le en commentaire 👇\\n\\n#poulpytexplique #actualites #decryptage #france #info",
   "segments": [
     {{
-      "text": "Pourquoi les tickets de caisse disparaissent pour de bon ? Poulpy t'explique !",
+      "text": "Pourquoi les cyberattaques explosent partout en fin d'année ? Poulpy t'explique !",
       "pose": "{sample_hook_pose}",
-      "highlight_word": "disparaissent",
-      "bg_prompt": "wide view of empty modern supermarket checkout counter, warm lighting, no people, no text",
-      "bg_query": "supermarket checkout counter"
+      "highlight_word": "cyberattaques",
+      "bg_prompt": "wide shot of glowing server racks inside dark modern datacenter, blue light, no people, no text",
+      "bg_query": "datacenter server racks"
     }}
   ]
 }}
@@ -681,34 +787,40 @@ Format JSON attendu :
     plan = ask_groq_json(
         client=client,
         candidate_models=candidate_models,
-        temperature=0.45,
-        max_output_tokens=3500,
+        temperature=0.42,
+        max_output_tokens=3600,
         min_needed_tokens=950,
         system_prompt=script_prompt,
         user_prompt=source_context,
     )
 
+    synchronize_hook_and_caption(plan)
     total_words = sum(len(s.get("text", "").split()) for s in plan.get("segments", []))
-    print(f"[SCRIPT] Premier jet : {len(plan.get('segments', []))} segments, {total_words} mots.")
+    print(f"[SCRIPT] Premier jet : {len(plan.get('segments', []))} segments, {total_words} mots. Hook : {plan.get('hook_question')}")
 
     if total_words < 228 or len(plan.get("segments", [])) < 13:
+        saved_hook = plan.get("hook_question", "")
         print("[SCRIPT] Texte un peu court pour >1m05s sans temps mort, enrichissement automatique via Groq...")
         try:
             plan = ask_groq_json(
                 client=client,
                 candidate_models=candidate_models,
-                temperature=0.45,
-                max_output_tokens=3700,
+                temperature=0.42,
+                max_output_tokens=3800,
                 min_needed_tokens=1000,
                 system_prompt=script_prompt,
                 user_prompt=(
                     f"{source_context}\n\n"
                     f"Ton premier jet faisait seulement {total_words} mots. "
-                    f"Garde un Segment 1 court et ultra-percutant (8 à 11 mots finissant par 'Poulpy t'explique !'), "
+                    f"Conserve exactement cette accroche limpide pour hook_question : \"{saved_hook}\" "
+                    f"(et Segment 1 = \"{saved_hook} Poulpy t'explique !\"), "
                     f"mais développe les segments 2 à 15 avec des détails concrets supplémentaires de l'article "
-                    f"(sans répéter aucun chiffre) pour atteindre environ 250 à 265 mots sur 15 segments."
+                    f"en français simple sans jargon pour atteindre environ 250 à 265 mots sur 15 segments."
                 ),
             )
+            if saved_hook and not plan.get("hook_question"):
+                plan["hook_question"] = saved_hook
+            synchronize_hook_and_caption(plan)
             new_words = sum(len(s.get("text", "").split()) for s in plan.get("segments", []))
             print(f"[SCRIPT] Jet enrichi : {len(plan.get('segments', []))} segments, {new_words} mots.")
         except Exception as exc:
@@ -792,6 +904,7 @@ def generate_bg_image(
         raw_banned = {
             "portrait", "selfie", "face", "headshot", "model", "bride", "wedding",
             "christmas", "advent", "santa", "easter", "halloween", "baby", "gift",
+            "flower", "flowers", "blossom", "petal", "flora", "butterfly", "insect",
         }
         banned_tags = {t for t in raw_banned if t not in context_low}
         human_tags = {
@@ -830,7 +943,6 @@ def generate_bg_image(
                 no_human_hits = []
                 for h in hits:
                     u = h.get("largeImageURL") or h.get("webformatURL")
-                    # Pixabay change l'URL signée à chaque requête : on dédoublonne par ID unique de photo !
                     hit_key = str(h.get("id") or h.get("pageURL") or u or "")
                     if not u or not hit_key or hit_key in used_ids:
                         continue
@@ -1437,9 +1549,8 @@ def build_cover(
 
 
 def sanitize_spoken_french(text: str) -> str:
-    """Nettoie le texte envoyé au moteur TTS pour une prononciation 100 % française sans liaison parasite."""
+    """Nettoie le texte envoyé au moteur TTS pour une prononciation française naturelle."""
     spoken = re.sub(r"\bpoulpy\b", "Poulpi", text, flags=re.IGNORECASE)
-    # Évite que "agents IA" soit lu "agents y a" tout en conservant "IA" à l'affichage
     spoken = re.sub(r"\b([lLdD]['’])IA\b", r"\1I.A.", spoken)
     spoken = re.sub(r"\bIA\b", "I.A.", spoken)
     return spoken
@@ -1465,8 +1576,8 @@ def _restore_display_punctuation(raw_words: list[dict], display_text: str) -> li
             w = "Poulpy"
         merged.append({"word": w, "start": item["start"], "end": item["end"]})
 
-    # Réaligne la ponctuation du texte original (virgules, points d'interrogation...) sur les mots correspondants
-    orig_tokens = [t for t in display_text.split() if t.strip()]
+    normalized_display = re.sub(r"\s+([?!;:])", r"\1", display_text)
+    orig_tokens = [t for t in normalized_display.split() if t.strip()]
     o_idx = 0
     for item in merged:
         clean_w = re.sub(r"\W+", "", item["word"].lower())
@@ -1484,7 +1595,8 @@ def _restore_display_punctuation(raw_words: list[dict], display_text: str) -> li
 
 
 def _estimate_word_timings(text: str, duration: float, pre_pad: float = 0.02) -> list[dict]:
-    tokens = [w for w in text.split() if w.strip()]
+    normalized_display = re.sub(r"\s+([?!;:])", r"\1", text)
+    tokens = [w for w in normalized_display.split() if w.strip()]
     if not tokens:
         return []
     usable = max(0.10, duration - pre_pad - 0.03)
@@ -1565,7 +1677,7 @@ def _write_sliced_stereo_wav(
     sliced = array.array("h", samples[sf * 2 : ef * 2])
 
     n_frames = len(sliced) // 2
-    fade_f = min(280, n_frames // 6)  # micro-fondu de ~6 ms anti-clic
+    fade_f = min(280, n_frames // 6)
     for f in range(fade_f):
         g_in = f / max(1, fade_f)
         sliced[f * 2] = int(sliced[f * 2] * g_in)
@@ -1585,8 +1697,8 @@ def _write_sliced_stereo_wav(
 
 def _strip_carrier_prefix_pcm(carrier_wav: Path, stripped_wav: Path) -> float:
     """
-    Supprime le mot-amorce ('Ok.') en coupant exactement dans la vallée de silence PCM réelle
-    entre 'Ok.' et le vrai premier mot de la phrase, puis retourne l'instant coupé en secondes.
+    Supprime le mot-amorce ('Ok.') en coupant dans la vallée de silence PCM réelle
+    entre 'Ok.' et le premier mot de la phrase, puis retourne l'instant coupé en secondes.
     """
     with wave.open(str(carrier_wav), "rb") as wf:
         sr = wf.getframerate()
@@ -1604,7 +1716,6 @@ def _strip_carrier_prefix_pcm(carrier_wav: Path, stripped_wav: Path) -> float:
     speech_thr = max(450, int(p95 * 0.08))
     silence_thr = max(320, int(p95 * 0.038))
 
-    # 1. Trouve la première bouffée vocale ("Ok.")
     n_w = len(peaks)
     w = 0
     while w < n_w and peaks[w] < speech_thr:
@@ -1612,12 +1723,11 @@ def _strip_carrier_prefix_pcm(carrier_wav: Path, stripped_wav: Path) -> float:
     while w < n_w and peaks[w] >= silence_thr:
         w += 1
 
-    # 2. Trouve la vallée de silence (>= 40 ms) puis la ré-attaque franche du vrai 1er mot
     gap_start = w
     while w < n_w:
         if peaks[w] >= speech_thr and max(peaks[w : min(n_w, w + 3)]) >= int(p95 * 0.12):
             if (w - gap_start) >= 4:
-                cut_win = max(gap_start, w - 2)  # garde 20 ms d'air avant la consonne
+                cut_win = max(gap_start, w - 2)
                 start_frame = cut_win * frames_per_win
                 _write_sliced_stereo_wav(samples, sr, start_frame, len(samples) // 2, stripped_wav)
                 return cut_win * 0.010
@@ -1636,8 +1746,8 @@ def trim_and_align_wav(
     post_pad_s: float = 0.028,
 ) -> list[dict]:
     """
-    Rogne tous les silences morts de début/fin ajoutés par edge-tts ET recale mathématiquement
-    chaque mot sur l'enveloppe acoustique PCM réelle (attaque, pauses de virgules et fin de parole).
+    Rogne les silences morts de début/fin ajoutés par edge-tts ET recale chaque mot
+    sur l'enveloppe acoustique PCM réelle (attaque, pauses de virgules et fin de parole).
     """
     with wave.open(str(in_wav), "rb") as wf:
         sr = wf.getframerate()
@@ -1650,7 +1760,7 @@ def trim_and_align_wav(
         shutil.copy2(in_wav, out_wav)
         return _estimate_word_timings(display_text, 0.4)
 
-    peaks, frames_per_win = _compute_stereo_window_peaks(samples, sr, win_sec=0.010)
+    peaks, _ = _compute_stereo_window_peaks(samples, sr, win_sec=0.010)
     sorted_p = sorted(peaks)
     p95 = sorted_p[int(0.95 * (len(sorted_p) - 1))] if sorted_p else 0
 
@@ -1703,7 +1813,6 @@ def trim_and_align_wav(
         e = max(s + 0.045, min(trimmed_dur, e))
         aligned.append({"word": w["word"], "start": s, "end": e})
 
-    # Recalage sur les pauses internes réelles (virgules / respirations >= 40 ms dans l'audio)
     trim_peaks = peaks[max(0, int(cut_start_s / 0.010)) : min(n_w, int(math.ceil(cut_end_s / 0.010)))]
     n_tp = len(trim_peaks)
     for k in range(1, len(aligned)):
@@ -1719,6 +1828,7 @@ def trim_and_align_wav(
 
         best_onset_win = None
         sil_end_win = None
+        sil_start_candidate = lo
         run_sil = 0
         for idx_w in range(lo, hi):
             if trim_peaks[idx_w] < offset_thr:
@@ -1777,8 +1887,8 @@ async def synthesize_clean_wav(
     force_carrier: bool = False,
 ) -> list[dict]:
     """
-    Synthétise, vérifie la netteté d'attaque du 1er mot, rogne tous les silences morts PCM
-    et retourne les timestamps de mots alignés à la frame près sur le signal audio réel.
+    Synthétise, vérifie la netteté d'attaque du 1er mot, rogne les silences morts PCM
+    et retourne les timestamps de mots alignés sur le signal audio réel.
     """
     spoken_input = sanitize_spoken_french(display_text)
     raw_mp3 = out_wav.with_suffix(".raw.mp3")
@@ -1841,9 +1951,9 @@ async def synthesize_clean_wav(
 
 async def prepare_segment_voice(seg_idx: int, text: str, wav_dest: Path) -> list[dict]:
     """
-    Assemble l'audio PCM 44.1 kHz d'un segment sans AUCUN temps mort parasite :
+    Assemble l'audio PCM 44.1 kHz d'un segment sans temps mort parasite :
     - Segment 1 : attaque dès 0.06s (avec mot-amorce forcé pour une 1re syllabe limpide)
-      + micro-pause de 0.12s + 'Poulpi t'explique !' rapide (+18%) sans virgule bloquante.
+      + micro-pause de 0.12s + 'Poulpy t'explique !' rapide (+18%).
     - Segments suivants : attaque directe à 0.04s.
     """
     if seg_idx == 0:
@@ -1873,7 +1983,7 @@ async def prepare_segment_voice(seg_idx: int, text: str, wav_dest: Path) -> list
             )
 
             lead_s = 0.06
-            pause_s = 0.12  # micro-pause nerveuse (fini le blanc de 1,25s)
+            pause_s = 0.12
             subprocess.run(
                 [
                     "ffmpeg", "-y", "-v", "error",
@@ -1931,7 +2041,7 @@ async def prepare_segment_voice(seg_idx: int, text: str, wav_dest: Path) -> list
 
 
 def stretch_segment_audio_and_timings(seg: dict, tempo: float) -> None:
-    """Ajuste imperceptiblement le tempo (ex: 0.95x) en recalant exactement les timestamps de mots."""
+    """Ajuste imperceptiblement le tempo (ex: 0.95x) en recalant les timestamps de mots."""
     if abs(tempo - 1.0) < 0.004:
         return
     src_wav = seg["wav_path"]
@@ -2015,8 +2125,7 @@ def compact_subtitle_tokens(wt: list[dict]) -> list[dict]:
 def group_words_for_tiktok(wt: list[dict]) -> list[list[dict]]:
     """
     Découpe les mots en micro-groupes dynamiques TikTok (1 à 2 mots, ou 3 si petit article <= 12 car.)
-    en forçant systématiquement une coupure sur chaque ponctuation (virgule, point...) ou pause >= 0.10s.
-    Garde 'POULPY T'EXPLIQUE !' groupé sur une seule ligne.
+    en coupant sur chaque ponctuation ou pause >= 0.10s, et garde 'POULPY T'EXPLIQUE !' groupé.
     """
     sig_items = [x for x in wt if x.get("is_sig")]
     normal_items = [x for x in wt if not x.get("is_sig")]
@@ -2060,7 +2169,7 @@ def group_words_for_tiktok(wt: list[dict]) -> list[list[dict]]:
 def write_ass_subtitles(all_chunks: list[dict], ass_path: Path) -> None:
     """
     Génère les sous-titres ASS remontés dans la zone optimale TikTok (MarginV=590)
-    avec synchronisation karaoké mot-par-mot au centième de seconde (zéro décalage visuel).
+    avec synchronisation karaoké mot-par-mot au centième de seconde.
     """
     header = """[Script Info]
 ScriptType: v4.00+
@@ -2085,7 +2194,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         chunk_start_cs = int(round(ch["start"] * 100))
         chunk_end_cs = max(chunk_start_cs + 6, int(round(ch["end"] * 100)))
 
-        # Calcule les bornes exactes en centièmes de seconde de chaque mot actif sans trou ni chevauchement
         word_bounds_cs: list[tuple[int, int]] = []
         cur_cs = chunk_start_cs
         for j, item in enumerate(w_items):
@@ -2293,7 +2401,6 @@ def render_video(
         p for p in sfx_dir.glob("*") if p.suffix.lower() in {".mp3", ".wav", ".m4a"}
     ) if sfx_dir.exists() else []
 
-    # Micro-whoosh court calé sur la transition de cover (80ms) pour ne jamais couvrir le 1er mot à 160ms
     if sfx_files:
         sfx_input_args = ["-i", str(sfx_files[0])]
         sfx_filter_tpl = "[{idx}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=0.18,adelay=60|60,apad[sfx]"
@@ -2319,7 +2426,6 @@ def render_video(
 
     if music_files:
         sfx_chain = sfx_filter_tpl.format(idx=3)
-        # Ducking léger de la musique sur les 1,8 premières secondes pour que le 1er mot ressorte à 100 %
         music_chain = (
             "[2:a]highpass=f=120,lowpass=f=8200,"
             "volume='if(lt(t,1.8),0.055+0.022*(t/1.8),0.085)':eval=frame[ma]"
@@ -2612,13 +2718,10 @@ async def step_generate() -> None:
         seg["word_timings"] = word_timings
         seg["audio_dur"] = probe_duration(wav_dest)
 
-    # Pauses ultra-serrées : 0.12s fixe après 'Poulpy t'explique !', 0.15s entre les segments suivants
     n_segs = len(segments)
     base_pauses = [0.12 if idx == 0 else (0.38 if idx == n_segs - 1 else 0.15) for idx in range(n_segs)]
     est_total = COVER_INTRO_SEC + sum(s["audio_dur"] for s in segments) + sum(base_pauses)
 
-    # Si le texte rogné sans blancs est légèrement sous 66.5s, on ajuste d'abord le tempo (0.93..0.99)
-    # UNIQUEMENT sur les segments 2..N pour ne jamais ralentir le Hook ni réintroduire de temps morts !
     if est_total < MIN_VIDEO_DURATION_SEC and n_segs > 1:
         body_voice_sum = sum(s["audio_dur"] for s in segments[1:])
         needed = MIN_VIDEO_DURATION_SEC - est_total
@@ -2632,7 +2735,6 @@ async def step_generate() -> None:
 
     raw_voice_total = sum(s["audio_dur"] for s in segments)
     residual_needed = max(0.0, MIN_VIDEO_DURATION_SEC - (COVER_INTRO_SEC + raw_voice_total + sum(base_pauses)))
-    # Zéro padding sur le Segment 1 (idx == 0) pour garder l'enchaînement immédiat après "Poulpy t'explique !"
     extra_per_body_seg = residual_needed / max(1, n_segs - 1) if n_segs > 1 else residual_needed
 
     ass_chunks = []
