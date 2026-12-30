@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import time
 import unicodedata
+import wave
 from pathlib import Path
 
 import edge_tts
@@ -31,15 +32,18 @@ TEMP_DIR = OUTPUT_DIR / "temp"
 GREENSCREEN_DIR = OUTPUT_DIR / "poulpy_fond_vert"
 PENDING_POST_PATH = OUTPUT_DIR / "pending_post.json"
 
-VOICE_NAME = os.getenv("POULPY_VOICE", "fr-FR-RemyMultilingualNeural")
-VOICE_RATE_HOOK = os.getenv("POULPY_VOICE_RATE_HOOK", "-2%")
-VOICE_RATE_BODY = os.getenv("POULPY_VOICE_RATE", "+3%")
+# Voix française native nette dès la 1re syllabe (sans accent anglais sur "cyber", "budget", etc.)
+VOICE_NAME = os.getenv("POULPY_VOICE", "fr-FR-HenriNeural")
+VOICE_RATE_HOOK = os.getenv("POULPY_VOICE_RATE_HOOK", "+4%")
+VOICE_RATE_SIG = os.getenv("POULPY_VOICE_RATE_SIG", "+18%")
+VOICE_PITCH_SIG = os.getenv("POULPY_VOICE_PITCH_SIG", "+2Hz")
+VOICE_RATE_BODY = os.getenv("POULPY_VOICE_RATE", "+4%")
 VOICE_PITCH = os.getenv("POULPY_VOICE_PITCH", "+0Hz")
 
 # Durée minimale ciblée à 66.5s pour rester au-dessus de 1 min 05 s (65s)
 MIN_VIDEO_DURATION_SEC = float(os.getenv("MIN_VIDEO_DURATION_SEC", "66.5"))
-COVER_FRAMES = 4
-COVER_INTRO_SEC = COVER_FRAMES / 30.0  # 4 frames exactes à 30 fps (0.1333s) pour la miniature
+COVER_FRAMES = 3
+COVER_INTRO_SEC = COVER_FRAMES / 30.0  # 3 frames exactes à 30 fps (0.10s) pour la miniature
 
 RSS_FEEDS = [
     ("Google News 1h", "https://news.google.com/rss/search?q=when:1h&hl=fr&gl=FR&ceid=FR:fr"),
@@ -56,28 +60,39 @@ THEME_PALETTES = {
     "steel_blue": ((25, 115, 210), (10, 35, 80)),
 }
 
-# Guide sémantique automatique pour les poses connues (toute autre pose ajoutée dans asset/poulpy sera aussi détectée)
+TINY_FR_WORDS = {
+    "a", "à", "au", "ce", "de", "du", "en", "et", "il", "je", "la", "le",
+    "ma", "me", "ne", "ni", "on", "ou", "où", "sa", "se", "si", "ta", "te",
+    "tu", "un", "va", "vu", "y",
+}
+
+# Guide sémantique automatique pour toutes les poses connues (et détection auto de toute nouvelle pose)
 KNOWN_POSE_GUIDES = {
-    "choque": "alerte, record, phénomène impressionnant, annonce choc ou chiffre spectaculaire",
-    "serieux": "explication factuelle posée, mesure officielle, contexte important ou conséquence sérieuse",
-    "explique": "pédagogie, décryptage d'un mécanisme, chiffre expliqué clairement avec regard engagé",
+    "choque": "alerte forte, record, phénomène spectaculaire, annonce choc ou statistique sidérante",
+    "serieux": "explication factuelle posée, mesure officielle, cadre légal ou conséquence importante",
+    "explique": "pédagogie active, décryptage clair d'un mécanisme ou d'une cause étape par étape",
+    "enquete": "investigation, zoom sur un détail caché, étude précise, coulisses ou analyse technique",
+    "tournoie": "rebondissement inattendu, bascule soudaine ('Mais attention...', 'Tout a changé'), effet waouh",
     "question": "interrogation franche, mystère, question d'ouverture ou question finale au public",
-    "sceptique": "doute, nuance, promesse à vérifier, sourcil levé face à un paradoxe ou un piège",
-    "inquiet": "préoccupation, risque météo/santé/économique, tension ou alerte à surveiller",
+    "sceptique": "doute, nuance, promesse à vérifier, sourcil levé face à un paradoxe ou une limite",
+    "inquiet": "préoccupation, risque cyber/météo/santé/économique, tension ou alerte à surveiller",
     "blase": "galère du quotidien, retard, hausse agaçante, ironie ou ras-le-bol léger",
-    "colere": "indignation, arnaque, abus manifeste, polémique vive ou injustice",
-    "idee": "déclic, solution concrète, astuce pratique, conseil utile ou point clé à retenir",
-    "malin": "clin d'œil complice, info insolite, ironie fine ou conclusion positive yeux ouverts",
-    "complice": "sourire complice yeux ouverts, anecdote insolite ou adresse directe sympathique",
-    "triste": "empathie, mauvaise nouvelle sociale ou écologique, perte ou constat touchant",
-    "peur": "frayeur, danger imminent, phénomène extrême ou fort suspense",
-    "fier": "succès, prouesse scientifique ou sportive, victoire ou record positif",
-    "rire": "situation cocasse, actu insolite drôle ou chute humoristique (interdit sur un sujet grave)",
-    "salut": "uniquement pour le segment 14 final (appel aux commentaires / au revoir)",
-    "outro": "uniquement pour le segment 14 final (appel aux commentaires)",
+    "colere": "indignation, cyberattaque/arnaque, abus manifeste, blocage ou injustice",
+    "idee": "déclic, solution concrète, astuce pratique, innovation clé ou recommandation utile",
+    "malin": "sourire complice yeux ouverts, stratégie habile, info insolite ou clin d'œil",
+    "complice": "confidence sympathique, coulisses ou adresse directe au spectateur",
+    "triste": "empathie, impact négatif, pertes subies, mauvaise nouvelle sociale ou écologique",
+    "peur": "danger imminent, menace forte ou phénomène extrême",
+    "fier": "succès, prouesse scientifique ou sportive, victoire ou avancée majeure",
+    "facepalm": "constat absurde, erreur grossière, bug ou situation ridicule",
+    "calcul": "énumération de chiffres, budget, facture ou comparaison chiffrée",
+    "abandonne": "exaspération comique face à une complication excessive",
+    "rire": "situation cocasse ou actu insolite légère (interdit sur un sujet grave)",
+    "salut": "UNIQUEMENT pour le tout dernier segment (appel aux commentaires / au revoir)",
+    "outro": "UNIQUEMENT pour le tout dernier segment (appel aux commentaires / départ final)",
     "content": (
         "UNIQUEMENT sur une vraie bonne nouvelle réjouissante "
-        "(STRICTEMENT INTERDIT sur un danger, une crise, une perturbation ou une statistique neutre)"
+        "(STRICTEMENT INTERDIT sur un danger, une attaque, une crise ou une statistique neutre)"
     ),
     "zen": (
         "UNIQUEMENT sur un conseil apaisant ou rassurant "
@@ -86,34 +101,38 @@ KNOWN_POSE_GUIDES = {
 }
 
 POSE_SYNONYM_CHAINS = {
-    "surprise": ["choque", "question", "serieux"],
-    "surpris": ["choque", "question", "serieux"],
-    "alerte": ["choque", "inquiet", "serieux"],
-    "etonne": ["choque", "question", "serieux"],
-    "neutre": ["explique", "serieux", "question"],
-    "grave": ["serieux", "inquiet", "choque"],
-    "pedagogue": ["explique", "serieux", "idee"],
-    "explication": ["explique", "serieux"],
-    "doute": ["sceptique", "question", "blase", "serieux"],
-    "curieux": ["question", "sceptique", "explique"],
+    "surprise": ["choque", "tournoie", "question", "serieux"],
+    "surpris": ["choque", "tournoie", "question", "serieux"],
+    "alerte": ["choque", "inquiet", "colere", "serieux"],
+    "etonne": ["choque", "tournoie", "question"],
+    "rebondissement": ["tournoie", "choque", "sceptique"],
+    "twist": ["tournoie", "choque", "malin"],
+    "neutre": ["explique", "serieux", "enquete"],
+    "grave": ["serieux", "inquiet", "triste"],
+    "pedagogue": ["explique", "enquete", "serieux", "idee"],
+    "explication": ["explique", "serieux", "enquete"],
+    "analyse": ["enquete", "explique", "serieux"],
+    "detective": ["enquete", "sceptique", "question"],
+    "doute": ["sceptique", "question", "enquete", "blase"],
+    "curieux": ["enquete", "question", "sceptique", "explique"],
     "perplexe": ["sceptique", "question", "blase"],
-    "anxieux": ["inquiet", "peur", "serieux"],
+    "anxieux": ["inquiet", "peur", "triste", "serieux"],
     "stresse": ["inquiet", "peur", "choque"],
     "enerve": ["colere", "blase", "serieux"],
     "furieux": ["colere", "blase", "choque"],
     "agace": ["blase", "colere", "sceptique"],
-    "ironique": ["sceptique", "malin", "blase"],
-    "astuce": ["idee", "malin", "explique", "content"],
+    "ironique": ["malin", "sceptique", "blase"],
+    "astuce": ["idee", "malin", "explique"],
     "conseil": ["idee", "explique", "zen", "serieux"],
     "heureux": ["malin", "complice", "fier", "content"],
     "joie": ["content", "fier", "malin"],
-    "positif": ["malin", "complice", "idee", "content"],
+    "positif": ["malin", "idee", "complice", "content"],
     "sourire": ["malin", "complice", "content"],
     "calme": ["zen", "serieux", "explique"],
-    "rassurant": ["zen", "explique", "malin", "serieux"],
-    "decu": ["triste", "blase", "serieux"],
+    "rassurant": ["zen", "explique", "idee", "serieux"],
+    "decu": ["triste", "blase", "inquiet"],
     "desole": ["triste", "inquiet", "serieux"],
-    "drole": ["rire", "malin", "complice", "content"],
+    "drole": ["rire", "malin", "tournoie"],
     "conclusion": ["salut", "outro", "question", "malin"],
     "fin": ["salut", "outro", "question"],
 }
@@ -142,10 +161,7 @@ def get_asset_subdir(subdir_name: str, patterns: tuple[str, ...]) -> Path:
 
 
 def normalize_pose_key(raw_name: str) -> str:
-    """
-    Normalise un nom de fichier ou de pose en clé sans accent ni numéro de variante.
-    Ex: 'Sérieux_2.mp4' -> 'serieux', 'choqué-3' -> 'choque', 'explique.mp4' -> 'explique'.
-    """
+    """Normalise un nom de fichier ou de pose en clé sans accent ni numéro de variante."""
     base = re.sub(r"_greenscreen$", "", (raw_name or "").strip(), flags=re.IGNORECASE)
     base = unicodedata.normalize("NFKD", base.lower())
     base = "".join(ch for ch in base if not unicodedata.combining(ch))
@@ -154,10 +170,7 @@ def normalize_pose_key(raw_name: str) -> str:
 
 
 def discover_pose_catalog() -> dict[str, dict[str, list[Path]]]:
-    """
-    Scanne automatiquement asset/poulpy et asset/poulpy_loops pour détecter toutes
-    les expressions (et leurs variantes _2, _3...) disponibles en vidéo ou en image.
-    """
+    """Scanne automatiquement asset/poulpy et asset/poulpy_loops pour détecter toutes les poses."""
     vid_exts = {".mp4", ".webm", ".mov"}
     img_exts = {".png", ".jpg", ".jpeg", ".webp"}
     folders = [
@@ -198,7 +211,6 @@ def discover_pose_catalog() -> dict[str, dict[str, list[Path]]]:
 
 
 def match_available_pose(pose: str, catalog: dict[str, dict[str, list[Path]]]) -> str:
-    """Associe une pose demandée par le LLM à la meilleure pose réellement présente dans le dossier."""
     clean = normalize_pose_key(pose)
     if clean in catalog:
         return clean
@@ -207,7 +219,7 @@ def match_available_pose(pose: str, catalog: dict[str, dict[str, list[Path]]]) -
         if candidate in catalog:
             return candidate
 
-    for preferred in ("explique", "serieux", "question", "choque"):
+    for preferred in ("explique", "serieux", "enquete", "question", "choque"):
         if preferred in catalog:
             return preferred
 
@@ -215,47 +227,69 @@ def match_available_pose(pose: str, catalog: dict[str, dict[str, list[Path]]]) -
 
 
 def build_pose_prompt_rules(catalog: dict[str, dict[str, list[Path]]]) -> tuple[str, str]:
-    """Construit dynamiquement la liste JSON et les consignes émotionnelles des poses détectées."""
     pose_names = list(catalog.keys())
     poses_json_list = json.dumps(pose_names, ensure_ascii=False)
     rule_lines = []
     for p in pose_names:
         desc = KNOWN_POSE_GUIDES.get(
             p,
-            f"utilise cette expression uniquement lorsque l'émotion ou l'action correspond clairement à '{p}'",
+            f"utilise cette expression lorsque l'émotion ou l'action du segment correspond clairement à '{p}'",
         )
         rule_lines.append(f'   - "{p}" : {desc}.')
     return poses_json_list, "\n".join(rule_lines)
 
 
 def diversify_segment_poses(plan: dict, catalog: dict[str, dict[str, list[Path]]]) -> None:
-    """Valide toutes les poses du plan et évite que deux segments consécutifs aient la même pose."""
+    """
+    Valide toutes les poses, empêche deux poses identiques consécutives, réserve salut/outro
+    au dernier segment, et limite la sur-répétition d'une même pose quand le catalogue est riche.
+    """
     plan["cover_pose"] = match_available_pose(plan.get("cover_pose", "choque"), catalog)
     segments = plan.get("segments", [])
     n_seg = len(segments)
-    available = list(catalog.keys())
+    available = [p for p in catalog.keys() if p not in {"salut", "outro"}] or list(catalog.keys())
+    max_per_pose = 2 if len(available) >= 9 else (3 if len(available) >= 6 else 99)
 
-    neutral_rotations = [
-        p for p in ("explique", "serieux", "sceptique", "question", "inquiet", "idee", "malin", "blase", "choque")
+    rotation_pool = [
+        p for p in (
+            "explique", "enquete", "serieux", "sceptique", "inquiet",
+            "question", "tournoie", "idee", "malin", "colere", "triste", "blase", "choque",
+        )
         if p in catalog
-    ] or available
+    ] + [p for p in available if p not in {"content", "zen"}]
 
+    counts: dict[str, int] = {}
     prev_pose = ""
+
     for idx, seg in enumerate(segments):
+        is_last = idx == n_seg - 1
         pose = match_available_pose(seg.get("pose", "serieux"), catalog)
 
-        # Réserve salut/outro au dernier segment si d'autres poses existent
-        if pose in {"salut", "outro"} and idx < n_seg - 1 and len(available) > 1:
+        if is_last:
+            if "salut" in catalog and pose not in {"salut", "outro"}:
+                pose = "salut"
+            elif "outro" in catalog and pose not in {"salut", "outro"}:
+                pose = "outro"
+        elif pose in {"salut", "outro"} and len(available) > 1:
             pose = match_available_pose("explique", catalog)
 
-        if pose == prev_pose and len(available) > 1:
-            next_raw = match_available_pose(segments[idx + 1].get("pose", ""), catalog) if idx + 1 < n_seg else ""
-            for alt in neutral_rotations:
-                if alt != prev_pose and alt != next_raw:
+        next_raw = match_available_pose(segments[idx + 1].get("pose", ""), catalog) if not is_last else ""
+        need_swap = (pose == prev_pose and len(available) > 1) or (
+            not is_last and counts.get(pose, 0) >= max_per_pose
+        )
+
+        if need_swap:
+            candidates_sorted = sorted(
+                rotation_pool or available,
+                key=lambda cand: (counts.get(cand, 0), rotation_pool.index(cand) if cand in rotation_pool else 99),
+            )
+            for alt in candidates_sorted:
+                if alt != prev_pose and alt != next_raw and alt not in {"salut", "outro"}:
                     pose = alt
                     break
 
         seg["pose"] = pose
+        counts[pose] = counts.get(pose, 0) + 1
         prev_pose = pose
 
 
@@ -437,8 +471,8 @@ def ask_groq_json(
     system_prompt: str,
     user_prompt: str,
     temperature: float = 0.4,
-    max_output_tokens: int = 3200,
-    min_needed_tokens: int = 850,
+    max_output_tokens: int = 3400,
+    min_needed_tokens: int = 900,
 ) -> dict:
     create_fn = client.chat.completions.create
     try:
@@ -594,37 +628,37 @@ def select_and_script_news(
         f"Titre : {chosen['title']}\n"
         f"Source : {chosen['source']}\n"
         f"Résumé RSS : {chosen['summary']}\n"
-        f"Contenu extrait : {article_text[:3600]}"
+        f"Contenu extrait : {article_text[:4000]}"
     )
 
     poses_json_list, pose_rules_block = build_pose_prompt_rules(pose_catalog)
     sample_hook_pose = "choque" if "choque" in pose_catalog else next(iter(pose_catalog.keys()))
 
     script_prompt = f"""
-Génère en JSON strict le paquet de production d'une vidéo TikTok 'Poulpy t'explique' d'environ 1 minute 08 à 1 minute 12 (~215 à 225 mots parlés au total).
+Génère en JSON strict le paquet de production d'une vidéo TikTok 'Poulpy t'explique' de 1 minute 08 à 1 minute 14 (~245 à 265 mots parlés au total, rythme dynamique sans blanc mort).
 Règles impératives :
-1. FIDÉLITÉ & ZÉRO RÉPÉTITION : utilise UNIQUEMENT les faits présents dans la source fournie (n'invente aucun chiffre). INTERDICTION de répéter deux fois la même statistique ou la même idée reformulée ailleurs dans la vidéo : chaque segment doit faire avancer l'explication.
-2. FLUIDITÉ ORALE & FRANÇAIS NATUREL :
-   - Style oral limpide, tutoiement ("tu"), français idiomatique irréprochable (vérifie le sens exact des mots : ne confonds jamais "prévenir" et "prévoir", ni "du jour au lendemain" avec "dès aujourd'hui").
-   - Évite les tics répétitifs : utilise AU MAXIMUM 2 connecteurs parlés sur l'ensemble des 14 segments (ne cumule pas "En gros", "Concrètement", "Le truc, c'est que", "Résultat").
-   - Arrondis les pourcentages à virgule lourds à l'oral (ex: dis "près de 32 pour cent" au lieu de "31,8 pour cent", et n'aligne jamais 3 pourcentages à la suite dans la même phrase). Écris le nombre en chiffres suivi de "pour cent" ou "euros" en toutes lettres (ex: "60 pour cent", "50 euros") pour une diction fluide.
-   - Ne cite jamais de sigles ou noms de revues anglaises difficiles à prononcer en français (ex: remplace "PLOS ONE" par "une étude scientifique").
-3. PROGRESSION NARRATIVE EN 14 SEGMENTS :
-   - Segment 1 (HOOK CLAIR ET PERCUTANT, 8 à 11 mots max) : question ou constat choc facile à comprendre immédiatement, qui finit exactement par "Poulpy t'explique !"
-   - Segments 2 à 4 (~16 mots par segment) : ce qui vient de se passer concrètement (qui, quoi, où, quand).
-   - Segments 5 à 8 (~17 mots par segment) : le mécanisme, la cause ou le contexte expliqué simplement étape par étape.
-   - Segments 9 à 11 (~17 mots par segment) : les chiffres clés (cités une seule fois), les coulisses ou un exemple parlant.
-   - Segments 12 à 13 (~16 mots par segment) : les conséquences concrètes au quotidien ou pour la suite.
-   - Segment 14 (~14 mots) : question ouverte tranchée pour déclencher les avis en commentaires.
-4. "cover_title" : 2 ou 3 mots COURTS MAXIMUM en MAJUSCULES sans émoji (ex: "PRIX DU TRAIN", "KILAUEA EN FEU", "ALERTE MÉTÉO").
+1. FIDÉLITÉ & ZÉRO RÉPÉTITION : utilise UNIQUEMENT les faits présents dans la source fournie (n'invente aucun chiffre). INTERDICTION de répéter deux fois la même statistique ou la même idée reformulée ailleurs dans la vidéo.
+2. ATTAQUE ULTRA-CLAIRE & FLUIDITÉ ORALE :
+   - Le TOUT PREMIER MOT du Segment 1 doit être un mot français percutant, franc et impossible à confondre à l'oreille (ex: "Pourquoi...", "Comment...", "Attention,", "Alerte :", "Depuis...", "Record :"). Évite de commencer par "Les" suivi d'un mot complexe en "s/c" ("Les cyber...") qui crée une liaison floue.
+   - Français naturel irréprochable, tutoiement ("tu"), maximum 2 connecteurs parlés sur toute la vidéo (ne cumule pas "En gros", "Concrètement", "Le truc", "Résultat").
+   - Arrondis les décimales lourdes à l'oral (ex: "près de 32 pour cent"). Écris les nombres en chiffres suivis de "pour cent", "euros" ou "dollars" en toutes lettres (ex: "60 pour cent", "50 euros").
+   - Évite tout jargon anglais obscur ou acronyme imprononçable en français.
+3. PROGRESSION NARRATIVE EN 15 SEGMENTS :
+   - Segment 1 (HOOK ÉCLAIR, 8 à 11 mots max) : question ou constat choc ultra-clair qui se termine exactement par "Poulpy t'explique !"
+   - Segments 2 à 4 (~17 à 19 mots par segment) : ce qui vient de se passer concrètement (qui, quoi, où, quand).
+   - Segments 5 à 9 (~17 à 19 mots par segment) : comment ça marche, la cause précise et le contexte expliqués simplement.
+   - Segments 10 à 12 (~17 à 19 mots par segment) : les chiffres clés (cités une seule fois), exemples concrets ou coulisses.
+   - Segments 13 à 14 (~17 à 19 mots par segment) : ce que ça change concrètement pour nous ou pour la suite.
+   - Segment 15 (~14 à 16 mots) : question ouverte tranchée pour déclencher le débat en commentaires.
+4. "cover_title" : 2 ou 3 mots COURTS EN FRANÇAIS et EN MAJUSCULES sans émoji (ex: "ALERTE CYBER", "PRIX DU TRAIN", "KILAUEA EN FEU").
 5. "theme_color" : une valeur parmi ["red_fire", "emerald_green", "neon_purple", "steel_blue"].
-6. "visual_topic_en" : le sujet visuel concret global de la vidéo en 2 ou 3 mots anglais (ex: "Hawaii volcano lava", "high speed train").
-7. COHÉRENCE ÉMOTIONNELLE DES POSES ("cover_pose" et chaque "pose" de segment, exactement parmi {poses_json_list}) :
+6. "visual_topic_en" : le sujet visuel concret global de la vidéo en 2 ou 3 mots anglais (ex: "cybersecurity server datacenter", "high speed train").
+7. VARIÉTÉ & COHÉRENCE DES POSES ("cover_pose" et chaque "pose" de segment, exactement parmi {poses_json_list}) :
 {pose_rules_block}
-   Varie les expressions d'un segment à l'autre : ne mets jamais deux fois la même pose sur deux segments consécutifs.
-8. "highlight_word" : 1 mot fort présent exactement dans "text" du segment à mettre en valeur à l'écran.
-9. "bg_prompt" : décor grand angle en anglais (10 à 14 mots) directement lié au sujet global ET au segment, SANS visage humain, SANS personnage, SANS texte ni poulpe (ex: "wide aerial view of glowing lava fissure on Kilauea volcano Hawaii at dusk, no people, no text").
-10. "bg_query" : 3 mots anglais concrets décrivant un lieu ou objet précis du sujet sans portrait humain (ex: "volcano lava eruption", "airport runway airplanes").
+   Exploite toute la palette d'expressions disponible : ne mets jamais deux fois la même pose d'affilée et évite de réutiliser une pose plus de 2 fois dans la vidéo.
+8. "highlight_word" : 1 mot fort présent exactement dans "text" du segment à mettre en valeur.
+9. "bg_prompt" : décor grand angle en anglais (10 à 14 mots) différent à chaque segment, lié au sujet, SANS aucun humain ni silhouette, SANS texte ni poulpe (ex: "wide shot of glowing server racks inside dark modern datacenter, blue neon, no people, no text").
+10. "bg_query" : 3 mots anglais concrets et VARIÉS d'un segment à l'autre décrivant un objet/lieu du sujet sans humain (ex: "server room cables", "digital circuit board", "network fiber optic").
 
 Format JSON attendu :
 {{
@@ -635,9 +669,9 @@ Format JSON attendu :
   "caption_seo": "Accroche SEO...\\n\\n📌 Ce qu'il faut retenir :\\n• Point 1\\n• Point 2\\n• Point 3\\n\\nSource : ...\\nTu trouves ça logique ou abusé ? 👇\\n\\n#poulpytexplique #actualites #decryptage #france #info",
   "segments": [
     {{
-      "text": "Les tickets de caisse bientôt finis pour de bon ? Poulpy t'explique !",
+      "text": "Pourquoi les tickets de caisse disparaissent pour de bon ? Poulpy t'explique !",
       "pose": "{sample_hook_pose}",
-      "highlight_word": "finis",
+      "highlight_word": "disparaissent",
       "bg_prompt": "wide view of empty modern supermarket checkout counter, warm lighting, no people, no text",
       "bg_query": "supermarket checkout counter"
     }}
@@ -648,8 +682,8 @@ Format JSON attendu :
         client=client,
         candidate_models=candidate_models,
         temperature=0.45,
-        max_output_tokens=3200,
-        min_needed_tokens=850,
+        max_output_tokens=3500,
+        min_needed_tokens=950,
         system_prompt=script_prompt,
         user_prompt=source_context,
     )
@@ -657,22 +691,22 @@ Format JSON attendu :
     total_words = sum(len(s.get("text", "").split()) for s in plan.get("segments", []))
     print(f"[SCRIPT] Premier jet : {len(plan.get('segments', []))} segments, {total_words} mots.")
 
-    if total_words < 185 or len(plan.get("segments", [])) < 11:
-        print("[SCRIPT] Texte un peu court pour >1m05s, enrichissement automatique via Groq...")
+    if total_words < 228 or len(plan.get("segments", [])) < 13:
+        print("[SCRIPT] Texte un peu court pour >1m05s sans temps mort, enrichissement automatique via Groq...")
         try:
             plan = ask_groq_json(
                 client=client,
                 candidate_models=candidate_models,
                 temperature=0.45,
-                max_output_tokens=3400,
-                min_needed_tokens=900,
+                max_output_tokens=3700,
+                min_needed_tokens=1000,
                 system_prompt=script_prompt,
                 user_prompt=(
                     f"{source_context}\n\n"
-                    f"Ton premier jet était trop court ({total_words} mots). "
-                    f"Garde un Segment 1 court et percutant, mais développe chaque explication des segments 2 à 14 "
-                    f"avec de nouveaux détails factuels de l'article (sans jamais répéter la même statistique) "
-                    f"pour atteindre environ 220 mots au total."
+                    f"Ton premier jet faisait seulement {total_words} mots. "
+                    f"Garde un Segment 1 court et ultra-percutant (8 à 11 mots finissant par 'Poulpy t'explique !'), "
+                    f"mais développe les segments 2 à 15 avec des détails concrets supplémentaires de l'article "
+                    f"(sans répéter aucun chiffre) pour atteindre environ 250 à 265 mots sur 15 segments."
                 ),
             )
             new_words = sum(len(s.get("text", "").split()) for s in plan.get("segments", []))
@@ -685,7 +719,7 @@ Format JSON attendu :
 
 
 def polish_bg_image(img: Image.Image, blur_radius: float) -> Image.Image:
-    """Recadre en 9:16, floute légèrement le fond pour détacher Poulpy et assombrit la zone des sous-titres."""
+    """Recadre en 9:16, floute légèrement l'arrière-plan et assombrit la zone remontée des sous-titres."""
     img = ImageOps.fit(img.convert("RGB"), (1080, 1920), method=Image.Resampling.LANCZOS)
     if blur_radius > 0:
         img = img.filter(ImageFilter.GaussianBlur(radius=blur_radius))
@@ -693,10 +727,10 @@ def polish_bg_image(img: Image.Image, blur_radius: float) -> Image.Image:
     rgba = img.convert("RGBA")
     overlay = Image.new("RGBA", (1080, 1920), (0, 0, 0, 34))
     odraw = ImageDraw.Draw(overlay)
-    for y in range(1120, 1920):
-        ratio = (y - 1120) / 800.0
-        alpha = int(34 + 120 * (ratio ** 1.3))
-        odraw.line([(0, y), (1080, y)], fill=(0, 0, 0, min(172, alpha)))
+    for y in range(1000, 1920):
+        ratio = (y - 1000) / 920.0
+        alpha = int(34 + 128 * (ratio ** 1.25))
+        odraw.line([(0, y), (1080, y)], fill=(0, 0, 0, min(176, alpha)))
 
     return Image.alpha_composite(rgba, overlay).convert("RGB")
 
@@ -707,10 +741,10 @@ def generate_bg_image(
     visual_topic_en: str,
     theme_color: str,
     dest: Path,
-    used_urls: set[str] | None = None,
+    used_ids: set[str] | None = None,
 ) -> Path:
-    if used_urls is None:
-        used_urls = set()
+    if used_ids is None:
+        used_ids = set()
 
     cf_account = os.getenv("CF_ACCOUNT_ID", "").strip()
     cf_token = os.getenv("CF_API_TOKEN", "").strip()
@@ -722,7 +756,7 @@ def generate_bg_image(
         )
         full_prompt = (
             f"{prompt}, wide angle environment shot, vertical 9:16 composition, "
-            f"cinematic lighting, shallow depth of field, no people, no faces, no text, no watermark"
+            f"cinematic lighting, shallow depth of field, no people, no silhouette, no faces, no text, no watermark"
         )
         try:
             resp = requests.post(
@@ -757,16 +791,20 @@ def generate_bg_image(
         context_low = f"{visual_topic_en} {bg_query}".lower()
         raw_banned = {
             "portrait", "selfie", "face", "headshot", "model", "bride", "wedding",
-            "christmas", "advent", "santa", "easter", "halloween", "baby",
+            "christmas", "advent", "santa", "easter", "halloween", "baby", "gift",
         }
         banned_tags = {t for t in raw_banned if t not in context_low}
-        human_tags = {"person", "woman", "man", "girl", "boy", "people"}
+        human_tags = {
+            "person", "woman", "man", "girl", "boy", "people",
+            "silhouette", "hoodie", "walking", "pedestrian", "human",
+        }
 
         search_attempts = [
-            (f"{visual_topic_en} {bg_query}".strip(), "vertical"),
             (bg_query.strip(), "vertical"),
+            (f"{visual_topic_en} {bg_query}".strip(), "vertical"),
+            (bg_query.strip(), "all"),
             (f"{visual_topic_en} {bg_query}".strip(), "all"),
-            (visual_topic_en.strip() or bg_query.strip(), "all"),
+            (visual_topic_en.strip(), "all"),
         ]
 
         for q_str, orient in search_attempts:
@@ -781,7 +819,7 @@ def generate_bg_image(
                         "orientation": orient,
                         "image_type": "photo",
                         "safesearch": "true",
-                        "per_page": 18,
+                        "per_page": 25,
                     },
                     timeout=20,
                 )
@@ -792,19 +830,21 @@ def generate_bg_image(
                 no_human_hits = []
                 for h in hits:
                     u = h.get("largeImageURL") or h.get("webformatURL")
-                    if not u or u in used_urls:
+                    # Pixabay change l'URL signée à chaque requête : on dédoublonne par ID unique de photo !
+                    hit_key = str(h.get("id") or h.get("pageURL") or u or "")
+                    if not u or not hit_key or hit_key in used_ids:
                         continue
                     htags = {t.strip().lower() for t in h.get("tags", "").split(",")}
                     if htags & banned_tags:
                         continue
-                    valid_hits.append(u)
+                    valid_hits.append((hit_key, u))
                     if not (htags & human_tags):
-                        no_human_hits.append(u)
+                        no_human_hits.append((hit_key, u))
 
                 chosen_pool = no_human_hits or valid_hits
                 if chosen_pool:
-                    img_url = chosen_pool[0]
-                    used_urls.add(img_url)
+                    chosen_key, img_url = chosen_pool[0]
+                    used_ids.add(chosen_key)
                     img_bytes = requests.get(img_url, timeout=20).content
                     img = Image.open(io.BytesIO(img_bytes))
                     polish_bg_image(img, blur_radius=4.2).save(dest, "JPEG", quality=90)
@@ -925,7 +965,6 @@ def extract_first_frame(video_path: Path, decoder_args: list[str] | None = None)
 
 
 def extract_clean_video_sprite(video_path: Path) -> Path:
-    """Extrait un sprite PNG détouré proprement depuis une vidéo (fond vert, bleu, blanc ou alpha)."""
     cached = TEMP_DIR / f"vsprite_{video_path.stem}.png"
     if cached.exists():
         return cached
@@ -949,7 +988,6 @@ def resolve_poulpy_png(
     pose: str,
     catalog: dict[str, dict[str, list[Path]]] | None = None,
 ) -> Path:
-    """Résout le sprite fixe (pour cover.png), même si la nouvelle expression n'existe qu'en .mp4."""
     cat = catalog or discover_pose_catalog()
     matched = match_available_pose(pose, cat)
     entry = cat.get(matched, {"videos": [], "images": []})
@@ -1000,7 +1038,6 @@ def _read_exact_bytes(stream, size: int) -> bytes:
 
 
 def calibrate_chroma_thresholds(rgb_img: Image.Image, mode: str = "greenscreen") -> tuple[int, int]:
-    """Calibre dynamiquement les seuils de dominance vert/bleu sur les bords de la 1re frame."""
     w, h = rgb_img.size
     samples = []
     step_x = max(1, w // 40)
@@ -1052,11 +1089,6 @@ def key_chroma_frame_pillow(
     luts: dict,
     mode: str = "greenscreen",
 ) -> Image.Image:
-    """
-    Détoure une frame RGB fond vert/bleu par dominance chromatique + flood-fill extérieur :
-    - L'intérieur de Poulpy (visage ombré, lunettes, yeux) reste verrouillé à alpha=255 (opaque).
-    - Le contour bénéficie d'un alpha progressif lissé et d'un despill anti-halo vert.
-    """
     w, h = rgb_img.size
     r, g, b = rgb_img.split()
 
@@ -1167,7 +1199,6 @@ def prepare_keyed_video_loop(
     decoder_args: list[str],
     orig_size: tuple[int, int],
 ) -> Path | None:
-    """Pré-détoure une boucle vidéo fond vert/bleu en fichier .mov RGBA sans perte mis en cache."""
     cached_mov = TEMP_DIR / f"keyed_{video_path.stem}.mov"
     if cached_mov.exists() and cached_mov.stat().st_size > 1024:
         return cached_mov
@@ -1321,10 +1352,6 @@ def resolve_poulpy_visual(
     catalog: dict[str, dict[str, list[Path]]] | None = None,
     usage_counts: dict[str, int] | None = None,
 ) -> tuple[Path, bool, dict]:
-    """
-    Sélectionne l'animation vidéo correspondant à la pose demandée, et alterne automatiquement
-    entre les variantes (ex: serieux.mp4, serieux_2.mp4) si plusieurs fichiers existent.
-    """
     cat = catalog or discover_pose_catalog()
     matched = match_available_pose(pose, cat)
     idx_use = (usage_counts or {}).get(matched, 0)
@@ -1363,14 +1390,14 @@ def build_cover(
 
     vignette = Image.new("RGBA", (1080, 1920), (0, 0, 0, 0))
     vdraw = ImageDraw.Draw(vignette)
-    for y in range(1100, 1920):
-        alpha = int(220 * ((y - 1100) / 820))
+    for y in range(1020, 1920):
+        alpha = int(225 * ((y - 1020) / 900))
         vdraw.line([(0, y), (1080, y)], fill=(*bot_c, alpha))
     base = Image.alpha_composite(base, vignette)
 
     poulpy = Image.open(resolve_poulpy_png(cover_pose, catalog)).convert("RGBA")
     px = (1080 - poulpy.width) // 2
-    py = 295
+    py = 285
     base.alpha_composite(poulpy, (px, py))
 
     draw = ImageDraw.Draw(base)
@@ -1397,7 +1424,7 @@ def build_cover(
         font_size -= 6
 
     line_step = int(font_size * 1.16)
-    y_text = 1355 if len(lines) == 2 else 1425
+    y_text = 1265 if len(lines) == 2 else 1335
     for line in lines:
         bbox = draw.textbbox((0, 0), line, font=font, stroke_width=12)
         tw = bbox[2] - bbox[0]
@@ -1409,14 +1436,61 @@ def build_cover(
     base.convert("RGB").save(out_path, "PNG")
 
 
-def _estimate_word_timings(text: str, duration: float) -> list[dict]:
-    tokens = [w for w in text.replace("Poulpi,", "Poulpy").split() if w.strip()]
+def sanitize_spoken_french(text: str) -> str:
+    """Nettoie le texte envoyé au moteur TTS pour une prononciation 100 % française sans liaison parasite."""
+    spoken = re.sub(r"\bpoulpy\b", "Poulpi", text, flags=re.IGNORECASE)
+    # Évite que "agents IA" soit lu "agents y a" tout en conservant "IA" à l'affichage
+    spoken = re.sub(r"\b([lLdD]['’])IA\b", r"\1I.A.", spoken)
+    spoken = re.sub(r"\bIA\b", "I.A.", spoken)
+    return spoken
+
+
+def _restore_display_punctuation(raw_words: list[dict], display_text: str) -> list[dict]:
+    """Réinjecte la ponctuation et l'orthographe d'affichage exactes ('Poulpy', 'IA', virgules) sur les tokens TTS."""
+    if not raw_words:
+        return []
+
+    merged: list[dict] = []
+    for item in raw_words:
+        w = item["word"].strip()
+        if not w:
+            continue
+        if merged and w.upper() in {"A", "A."} and re.sub(r"[^A-Za-zÀ-ÿ'’]", "", merged[-1]["word"]).upper() in {"I", "L'I", "L’I", "D'I", "D’I"}:
+            prefix = re.sub(r"[iI]\.?$", "", merged[-1]["word"])
+            merged[-1]["word"] = f"{prefix}IA"
+            merged[-1]["end"] = item["end"]
+            continue
+        w = re.sub(r"\bI\.?A\.?\b", "IA", w)
+        if w.lower().rstrip(".,!?;:") == "poulpi":
+            w = "Poulpy"
+        merged.append({"word": w, "start": item["start"], "end": item["end"]})
+
+    # Réaligne la ponctuation du texte original (virgules, points d'interrogation...) sur les mots correspondants
+    orig_tokens = [t for t in display_text.split() if t.strip()]
+    o_idx = 0
+    for item in merged:
+        clean_w = re.sub(r"\W+", "", item["word"].lower())
+        if not clean_w:
+            continue
+        for look in range(o_idx, min(len(orig_tokens), o_idx + 4)):
+            orig_tok = orig_tokens[look]
+            clean_o = re.sub(r"\W+", "", orig_tok.lower())
+            if clean_o == clean_w or (clean_w == "poulpy" and clean_o == "poulpy"):
+                item["word"] = orig_tok
+                o_idx = look + 1
+                break
+
+    return merged
+
+
+def _estimate_word_timings(text: str, duration: float, pre_pad: float = 0.02) -> list[dict]:
+    tokens = [w for w in text.split() if w.strip()]
     if not tokens:
         return []
-    usable = max(0.12, duration - 0.08)
-    weights = [max(1, len(re.sub(r"\W+", "", w))) for w in tokens]
+    usable = max(0.10, duration - pre_pad - 0.03)
+    weights = [max(1, len(re.sub(r"\W+", "", w))) + (2 if re.search(r"[,.;:?!]", w) else 0) for w in tokens]
     total_w = sum(weights)
-    cursor = 0.04
+    cursor = pre_pad
     out = []
     for w, weight in zip(tokens, weights):
         span = usable * (weight / total_w)
@@ -1425,8 +1499,13 @@ def _estimate_word_timings(text: str, duration: float) -> list[dict]:
     return out
 
 
-async def _raw_edge_tts(spoken_input: str, mp3_path: Path, rate: str) -> list[dict]:
-    kwargs = {"text": spoken_input, "voice": VOICE_NAME, "rate": rate, "pitch": VOICE_PITCH}
+async def _raw_edge_tts(
+    spoken_input: str,
+    mp3_path: Path,
+    rate: str,
+    pitch: str = VOICE_PITCH,
+) -> list[dict]:
+    kwargs = {"text": spoken_input, "voice": VOICE_NAME, "rate": rate, "pitch": pitch}
     if "boundary" in inspect.signature(edge_tts.Communicate.__init__).parameters:
         kwargs["boundary"] = "WordBoundary"
 
@@ -1442,12 +1521,10 @@ async def _raw_edge_tts(spoken_input: str, mp3_path: Path, rate: str) -> list[di
                     audio_bytes.extend(chunk["data"])
                 elif ctype == "WordBoundary":
                     start_s = chunk["offset"] / 10_000_000.0
-                    dur_s = max(0.08, chunk["duration"] / 10_000_000.0)
-                    w_txt = chunk["text"].rstrip(",")
-                    if not w_txt.strip():
+                    dur_s = max(0.06, chunk["duration"] / 10_000_000.0)
+                    w_txt = chunk["text"].strip()
+                    if not w_txt:
                         continue
-                    if w_txt.lower() == "poulpi":
-                        w_txt = "Poulpy"
                     words.append({"word": w_txt, "start": start_s, "end": start_s + dur_s})
 
             if audio_bytes:
@@ -1462,103 +1539,312 @@ async def _raw_edge_tts(spoken_input: str, mp3_path: Path, rate: str) -> list[di
     raise RuntimeError("Échec de génération audio edge-tts.")
 
 
-def _is_first_word_clipped(audio_path: Path, words: list[dict]) -> bool:
-    """Détecte dans le signal PCM si edge-tts a avalé ou muté le début de la phrase."""
+def _compute_stereo_window_peaks(samples: array.array, sr: int, win_sec: float = 0.010) -> tuple[list[int], int]:
+    """Calcule l'enveloppe crête par fenêtre de 10 ms sur un signal PCM 16-bit stéréo."""
+    frames_per_win = max(1, int(sr * win_sec))
+    samples_per_win = frames_per_win * 2
+    n_total = len(samples)
+    peaks: list[int] = []
+    for base in range(0, n_total, samples_per_win):
+        end = min(n_total, base + samples_per_win)
+        pk = max((abs(samples[k]) for k in range(base, end, 6)), default=0)
+        peaks.append(pk)
+    return peaks, frames_per_win
+
+
+def _write_sliced_stereo_wav(
+    samples: array.array,
+    sr: int,
+    start_frame: int,
+    end_frame: int,
+    out_wav: Path,
+) -> float:
+    total_frames = len(samples) // 2
+    sf = max(0, min(total_frames - 1, start_frame))
+    ef = max(sf + 1, min(total_frames, end_frame))
+    sliced = array.array("h", samples[sf * 2 : ef * 2])
+
+    n_frames = len(sliced) // 2
+    fade_f = min(280, n_frames // 6)  # micro-fondu de ~6 ms anti-clic
+    for f in range(fade_f):
+        g_in = f / max(1, fade_f)
+        sliced[f * 2] = int(sliced[f * 2] * g_in)
+        sliced[f * 2 + 1] = int(sliced[f * 2 + 1] * g_in)
+        bi = (n_frames - 1 - f) * 2
+        sliced[bi] = int(sliced[bi] * g_in)
+        sliced[bi + 1] = int(sliced[bi + 1] * g_in)
+
+    with wave.open(str(out_wav), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(sliced.tobytes())
+
+    return n_frames / float(sr)
+
+
+def _strip_carrier_prefix_pcm(carrier_wav: Path, stripped_wav: Path) -> float:
+    """
+    Supprime le mot-amorce ('Ok.') en coupant exactement dans la vallée de silence PCM réelle
+    entre 'Ok.' et le vrai premier mot de la phrase, puis retourne l'instant coupé en secondes.
+    """
+    with wave.open(str(carrier_wav), "rb") as wf:
+        sr = wf.getframerate()
+        raw = wf.readframes(wf.getnframes())
+
+    samples = array.array("h")
+    samples.frombytes(raw)
+    peaks, frames_per_win = _compute_stereo_window_peaks(samples, sr, win_sec=0.010)
+    if not peaks:
+        shutil.copy2(carrier_wav, stripped_wav)
+        return 0.0
+
+    sorted_p = sorted(peaks)
+    p95 = sorted_p[int(0.95 * (len(sorted_p) - 1))]
+    speech_thr = max(450, int(p95 * 0.08))
+    silence_thr = max(320, int(p95 * 0.038))
+
+    # 1. Trouve la première bouffée vocale ("Ok.")
+    n_w = len(peaks)
+    w = 0
+    while w < n_w and peaks[w] < speech_thr:
+        w += 1
+    while w < n_w and peaks[w] >= silence_thr:
+        w += 1
+
+    # 2. Trouve la vallée de silence (>= 40 ms) puis la ré-attaque franche du vrai 1er mot
+    gap_start = w
+    while w < n_w:
+        if peaks[w] >= speech_thr and max(peaks[w : min(n_w, w + 3)]) >= int(p95 * 0.12):
+            if (w - gap_start) >= 4:
+                cut_win = max(gap_start, w - 2)  # garde 20 ms d'air avant la consonne
+                start_frame = cut_win * frames_per_win
+                _write_sliced_stereo_wav(samples, sr, start_frame, len(samples) // 2, stripped_wav)
+                return cut_win * 0.010
+        w += 1
+
+    shutil.copy2(carrier_wav, stripped_wav)
+    return 0.0
+
+
+def trim_and_align_wav(
+    in_wav: Path,
+    out_wav: Path,
+    words: list[dict],
+    display_text: str,
+    pre_pad_s: float = 0.020,
+    post_pad_s: float = 0.028,
+) -> list[dict]:
+    """
+    Rogne tous les silences morts de début/fin ajoutés par edge-tts ET recale mathématiquement
+    chaque mot sur l'enveloppe acoustique PCM réelle (attaque, pauses de virgules et fin de parole).
+    """
+    with wave.open(str(in_wav), "rb") as wf:
+        sr = wf.getframerate()
+        raw = wf.readframes(wf.getnframes())
+
+    samples = array.array("h")
+    samples.frombytes(raw)
+    total_frames = len(samples) // 2
+    if total_frames == 0:
+        shutil.copy2(in_wav, out_wav)
+        return _estimate_word_timings(display_text, 0.4)
+
+    peaks, frames_per_win = _compute_stereo_window_peaks(samples, sr, win_sec=0.010)
+    sorted_p = sorted(peaks)
+    p95 = sorted_p[int(0.95 * (len(sorted_p) - 1))] if sorted_p else 0
+
+    if p95 < 250:
+        shutil.copy2(in_wav, out_wav)
+        return _estimate_word_timings(display_text, total_frames / float(sr))
+
+    onset_thr = max(360, int(p95 * 0.065))
+    offset_thr = max(300, int(p95 * 0.045))
+    n_w = len(peaks)
+
+    first_win = 0
+    for k in range(n_w):
+        if peaks[k] >= onset_thr and max(peaks[k : min(n_w, k + 3)]) >= int(p95 * 0.11):
+            first_win = k
+            break
+
+    last_win = n_w - 1
+    for k in range(n_w - 1, first_win, -1):
+        if peaks[k] >= offset_thr:
+            last_win = k
+            break
+
+    speech_start_s = first_win * 0.010
+    speech_end_s = (last_win + 1) * 0.010
+    cut_start_s = max(0.0, speech_start_s - pre_pad_s)
+    cut_end_s = min(total_frames / float(sr), speech_end_s + post_pad_s)
+
+    start_frame = int(round(cut_start_s * sr))
+    end_frame = int(round(cut_end_s * sr))
+    trimmed_dur = _write_sliced_stereo_wav(samples, sr, start_frame, end_frame, out_wav)
+
+    new_speech_start = max(0.0, speech_start_s - cut_start_s)
+    new_speech_end = max(new_speech_start + 0.06, min(trimmed_dur, speech_end_s - cut_start_s))
+
+    clean_words = _restore_display_punctuation(words, display_text)
+    if not clean_words:
+        return _estimate_word_timings(display_text, trimmed_dur, pre_pad=new_speech_start)
+
+    wb_0 = clean_words[0]["start"]
+    wb_1 = max(wb_0 + 0.06, clean_words[-1]["end"])
+    scale = (new_speech_end - new_speech_start) / (wb_1 - wb_0)
+    scale = max(0.80, min(1.25, scale))
+
+    aligned: list[dict] = []
+    for w in clean_words:
+        s = new_speech_start + (w["start"] - wb_0) * scale
+        e = new_speech_start + (w["end"] - wb_0) * scale
+        s = max(0.0, min(trimmed_dur - 0.04, s))
+        e = max(s + 0.045, min(trimmed_dur, e))
+        aligned.append({"word": w["word"], "start": s, "end": e})
+
+    # Recalage sur les pauses internes réelles (virgules / respirations >= 40 ms dans l'audio)
+    trim_peaks = peaks[max(0, int(cut_start_s / 0.010)) : min(n_w, int(math.ceil(cut_end_s / 0.010)))]
+    n_tp = len(trim_peaks)
+    for k in range(1, len(aligned)):
+        prev_w = aligned[k - 1]
+        cur_w = aligned[k]
+        has_punct = bool(re.search(r"[,.;:?!…]$", prev_w["word"]))
+        if not has_punct and (cur_w["start"] - prev_w["end"]) < 0.075:
+            continue
+
+        center_win = int(round(cur_w["start"] / 0.010))
+        lo = max(2, center_win - 18)
+        hi = min(n_tp - 2, center_win + 18)
+
+        best_onset_win = None
+        sil_end_win = None
+        run_sil = 0
+        for idx_w in range(lo, hi):
+            if trim_peaks[idx_w] < offset_thr:
+                if run_sil == 0:
+                    sil_start_candidate = idx_w
+                run_sil += 1
+            else:
+                if run_sil >= 4 and trim_peaks[idx_w] >= onset_thr:
+                    best_onset_win = idx_w
+                    sil_end_win = sil_start_candidate
+                    break
+                run_sil = 0
+
+        if best_onset_win is not None:
+            snapped_s = best_onset_win * 0.010
+            if abs(snapped_s - cur_w["start"]) <= 0.20:
+                delta = snapped_s - cur_w["start"]
+                cur_w["start"] = snapped_s
+                cur_w["end"] = max(snapped_s + 0.045, min(trimmed_dur, cur_w["end"] + delta * 0.5))
+                if sil_end_win is not None:
+                    prev_w["end"] = min(prev_w["end"], max(prev_w["start"] + 0.045, sil_end_win * 0.010))
+
+    aligned[0]["start"] = new_speech_start
+    aligned[-1]["end"] = max(aligned[-1]["start"] + 0.05, new_speech_end)
+    return aligned
+
+
+def _is_first_word_weak(wav_path: Path, words: list[dict]) -> bool:
+    """Vérifie si le premier mot est étouffé par rapport au reste de la phrase (ratio d'énergie relatif)."""
     if not words:
         return False
     try:
-        pcm = subprocess.check_output(
-            [
-                "ffmpeg", "-v", "error", "-i", str(audio_path),
-                "-f", "s16le", "-ac", "1", "-ar", "16000", "-",
-            ]
-        )
+        with wave.open(str(wav_path), "rb") as wf:
+            sr = wf.getframerate()
+            raw = wf.readframes(wf.getnframes())
         samples = array.array("h")
-        samples.frombytes(pcm)
-        if not samples:
+        samples.frombytes(raw)
+        peaks, _ = _compute_stereo_window_peaks(samples, sr, win_sec=0.010)
+        if len(peaks) < 8:
             return False
-
-        s0 = max(0, int(words[0]["start"] * 16000))
-        s1 = min(len(samples), max(s0 + 960, int(words[0]["end"] * 16000)))
-        peak_first = max((abs(x) for x in samples[s0:s1]), default=0)
-        if peak_first < 1100:
-            return True
-
-        first_audible_idx = next((idx for idx, val in enumerate(samples) if abs(val) > 1200), 0)
-        first_audible_sec = first_audible_idx / 16000.0
-        return (first_audible_sec - words[0]["start"]) > 0.16
+        p90 = sorted(peaks)[int(0.90 * (len(peaks) - 1))]
+        if p90 < 500:
+            return False
+        first_span_wins = max(14, min(len(peaks), int((words[0]["end"] + 0.12) / 0.010)))
+        first_pk = max(peaks[:first_span_wins], default=0)
+        return first_pk < int(p90 * 0.26)
     except Exception:
         return False
 
 
-async def synthesize_clean_wav(text: str, out_wav: Path, rate: str) -> list[dict]:
-    # Empêche la liaison anglaise "Pool-pit explique" tout en gardant "Poulpy" dans les sous-titres
-    spoken_input = re.sub(
-        r"\bpoulpy\s+(?=t['’]explique\b)",
-        "Poulpi, ",
-        text,
-        flags=re.IGNORECASE,
-    )
-    spoken_input = re.sub(r"\bpoulpy\b", "Poulpi", spoken_input, flags=re.IGNORECASE)
+async def synthesize_clean_wav(
+    display_text: str,
+    out_wav: Path,
+    rate: str,
+    pitch: str = VOICE_PITCH,
+    force_carrier: bool = False,
+) -> list[dict]:
+    """
+    Synthétise, vérifie la netteté d'attaque du 1er mot, rogne tous les silences morts PCM
+    et retourne les timestamps de mots alignés à la frame près sur le signal audio réel.
+    """
+    spoken_input = sanitize_spoken_french(display_text)
+    raw_mp3 = out_wav.with_suffix(".raw.mp3")
+    raw_wav = out_wav.with_suffix(".raw.wav")
 
-    tmp_mp3 = out_wav.with_suffix(".raw.mp3")
-    words = await _raw_edge_tts(spoken_input, tmp_mp3, rate=rate)
+    use_carrier = force_carrier
+    words: list[dict] = []
 
-    if _is_first_word_clipped(tmp_mp3, words):
-        print(f"[TTS] Début avalé détecté sur '{text[:36]}...', correction par mot-amorce...")
+    if not use_carrier:
+        words = await _raw_edge_tts(spoken_input, raw_mp3, rate=rate, pitch=pitch)
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-v", "error", "-i", str(raw_mp3),
+                "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le",
+                str(raw_wav),
+            ],
+            check=True,
+        )
+        raw_mp3.unlink(missing_ok=True)
+        if _is_first_word_weak(raw_wav, words):
+            print(f"[TTS] Attaque faible détectée sur '{display_text[:34]}...', régénération avec amorce vocodeur...")
+            use_carrier = True
+
+    if use_carrier:
         carrier_mp3 = out_wav.with_suffix(".carrier.mp3")
-        c_words = await _raw_edge_tts(f"Alors. {spoken_input}", carrier_mp3, rate=rate)
-
-        start_idx = 1
-        if c_words and re.sub(r"\W+", "", c_words[0]["word"].lower()) == "alors":
-            while start_idx < len(c_words) and not re.sub(r"\W+", "", c_words[start_idx]["word"]):
-                start_idx += 1
-
-        if len(c_words) > start_idx:
-            cut_s = max(0.0, c_words[start_idx]["start"] - 0.035)
-            subprocess.run(
-                [
-                    "ffmpeg", "-y", "-v", "error",
-                    "-i", str(carrier_mp3),
-                    "-af", f"atrim=start={cut_s:.4f},asetpts=PTS-STARTPTS",
-                    "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le",
-                    str(out_wav),
-                ],
-                check=True,
-            )
-            carrier_mp3.unlink(missing_ok=True)
-            tmp_mp3.unlink(missing_ok=True)
-            trimmed_words = [
-                {
-                    "word": w["word"],
-                    "start": max(0.0, w["start"] - cut_s),
-                    "end": max(0.06, w["end"] - cut_s),
-                }
-                for w in c_words[start_idx:]
-            ]
-            return trimmed_words
+        carrier_wav = out_wav.with_suffix(".carrier.wav")
+        c_words = await _raw_edge_tts(f"Ok. {spoken_input}", carrier_mp3, rate=rate, pitch=pitch)
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-v", "error", "-i", str(carrier_mp3),
+                "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le",
+                str(carrier_wav),
+            ],
+            check=True,
+        )
         carrier_mp3.unlink(missing_ok=True)
 
-    subprocess.run(
-        [
-            "ffmpeg", "-y", "-v", "error", "-i", str(tmp_mp3),
-            "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le",
-            str(out_wav),
-        ],
-        check=True,
-    )
-    tmp_mp3.unlink(missing_ok=True)
+        cut_sec = _strip_carrier_prefix_pcm(carrier_wav, raw_wav)
+        carrier_wav.unlink(missing_ok=True)
 
-    if not words:
-        words = _estimate_word_timings(text, probe_duration(out_wav))
-    return words
+        if cut_sec > 0.05 and len(c_words) >= 2:
+            drop_idx = 1
+            while drop_idx < len(c_words) and not re.sub(r"\W+", "", c_words[drop_idx]["word"]):
+                drop_idx += 1
+            words = [
+                {
+                    "word": w["word"],
+                    "start": max(0.0, w["start"] - cut_sec),
+                    "end": max(0.05, w["end"] - cut_sec),
+                }
+                for w in c_words[drop_idx:]
+            ]
+        elif not raw_wav.exists():
+            raise RuntimeError("Échec de découpe PCM du mot-amorce.")
+
+    aligned_words = trim_and_align_wav(raw_wav, out_wav, words, display_text=display_text)
+    raw_wav.unlink(missing_ok=True)
+    return aligned_words
 
 
 async def prepare_segment_voice(seg_idx: int, text: str, wav_dest: Path) -> list[dict]:
     """
-    Prépare l'audio PCM 44.1 kHz d'un segment :
-    - Sur la Phrase 1 : amorce de 0.26 s après la miniature + débit posé (-2%) + vraie pause de 0.34 s avant 'Poulpy t'explique !'.
-    - Sur les phrases suivantes : amorce douce de 0.06 s + débit naturel (+3%).
+    Assemble l'audio PCM 44.1 kHz d'un segment sans AUCUN temps mort parasite :
+    - Segment 1 : attaque dès 0.06s (avec mot-amorce forcé pour une 1re syllabe limpide)
+      + micro-pause de 0.12s + 'Poulpi t'explique !' rapide (+18%) sans virgule bloquante.
+    - Segments suivants : attaque directe à 0.04s.
     """
     if seg_idx == 0:
         m = re.match(r"^(.*?)\s*(poulpy\s+t['’]explique\s*[!?.]*)\s*$", text.strip(), flags=re.IGNORECASE)
@@ -1570,18 +1856,30 @@ async def prepare_segment_voice(seg_idx: int, text: str, wav_dest: Path) -> list
             hook_wav = TEMP_DIR / "seg0_hook.wav"
             sig_wav = TEMP_DIR / "seg0_sig.wav"
 
-            w_hook = await synthesize_clean_wav(hook_txt, hook_wav, rate=VOICE_RATE_HOOK)
+            w_hook = await synthesize_clean_wav(
+                hook_txt,
+                hook_wav,
+                rate=VOICE_RATE_HOOK,
+                force_carrier=True,
+            )
             dur_hook = probe_duration(hook_wav)
-            w_sig = await synthesize_clean_wav("Poulpi, t'explique !", sig_wav, rate=VOICE_RATE_HOOK)
 
-            lead_s = 0.26
-            pause_s = 0.34
+            w_sig = await synthesize_clean_wav(
+                "Poulpy t'explique !",
+                sig_wav,
+                rate=VOICE_RATE_SIG,
+                pitch=VOICE_PITCH_SIG,
+                force_carrier=False,
+            )
+
+            lead_s = 0.06
+            pause_s = 0.12  # micro-pause nerveuse (fini le blanc de 1,25s)
             subprocess.run(
                 [
                     "ffmpeg", "-y", "-v", "error",
-                    "-f", "lavfi", "-t", f"{lead_s:.3f}", "-i", "anullsrc=r=44100:cl=stereo",
+                    "-f", "lavfi", "-t", f"{lead_s:.4f}", "-i", "anullsrc=r=44100:cl=stereo",
                     "-i", str(hook_wav),
-                    "-f", "lavfi", "-t", f"{pause_s:.3f}", "-i", "anullsrc=r=44100:cl=stereo",
+                    "-f", "lavfi", "-t", f"{pause_s:.4f}", "-i", "anullsrc=r=44100:cl=stereo",
                     "-i", str(sig_wav),
                     "-filter_complex",
                     "[0:a][1:a][2:a][3:a]concat=n=4:v=0:a=1,aformat=sample_rates=44100:channel_layouts=stereo[a]",
@@ -1598,21 +1896,28 @@ async def prepare_segment_voice(seg_idx: int, text: str, wav_dest: Path) -> list
                 for w in w_hook
             ]
             sig_offset = lead_s + dur_hook + pause_s
-            combined.extend(
-                {"word": w["word"], "start": w["start"] + sig_offset, "end": w["end"] + sig_offset}
-                for w in w_sig
-            )
+            for w in w_sig:
+                combined.append({
+                    "word": w["word"],
+                    "start": w["start"] + sig_offset,
+                    "end": w["end"] + sig_offset,
+                    "is_sig": True,
+                })
             return combined
 
-    rate = VOICE_RATE_HOOK if seg_idx == 0 else VOICE_RATE_BODY
-    lead_s = 0.26 if seg_idx == 0 else 0.06
+    lead_s = 0.06 if seg_idx == 0 else 0.04
     body_wav = TEMP_DIR / f"raw_body_{seg_idx:02d}.wav"
-    words = await synthesize_clean_wav(text, body_wav, rate=rate)
+    words = await synthesize_clean_wav(
+        text,
+        body_wav,
+        rate=VOICE_RATE_HOOK if seg_idx == 0 else VOICE_RATE_BODY,
+        force_carrier=(seg_idx == 0),
+    )
 
     subprocess.run(
         [
             "ffmpeg", "-y", "-v", "error",
-            "-f", "lavfi", "-t", f"{lead_s:.3f}", "-i", "anullsrc=r=44100:cl=stereo",
+            "-f", "lavfi", "-t", f"{lead_s:.4f}", "-i", "anullsrc=r=44100:cl=stereo",
             "-i", str(body_wav),
             "-filter_complex",
             "[0:a][1:a]concat=n=2:v=0:a=1,aformat=sample_rates=44100:channel_layouts=stereo[a]",
@@ -1623,6 +1928,28 @@ async def prepare_segment_voice(seg_idx: int, text: str, wav_dest: Path) -> list
     )
     body_wav.unlink(missing_ok=True)
     return [{"word": w["word"], "start": w["start"] + lead_s, "end": w["end"] + lead_s} for w in words]
+
+
+def stretch_segment_audio_and_timings(seg: dict, tempo: float) -> None:
+    """Ajuste imperceptiblement le tempo (ex: 0.95x) en recalant exactement les timestamps de mots."""
+    if abs(tempo - 1.0) < 0.004:
+        return
+    src_wav = seg["wav_path"]
+    stretched_wav = src_wav.with_name(f"{src_wav.stem}_tempo.wav")
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-v", "error", "-i", str(src_wav),
+            "-af", f"atempo={tempo:.5f}",
+            "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le",
+            str(stretched_wav),
+        ],
+        check=True,
+    )
+    shutil.move(str(stretched_wav), str(src_wav))
+    seg["audio_dur"] = probe_duration(src_wav)
+    for w in seg["word_timings"]:
+        w["start"] = w["start"] / tempo
+        w["end"] = w["end"] / tempo
 
 
 def probe_duration(media_path: Path) -> float:
@@ -1638,15 +1965,11 @@ def probe_duration(media_path: Path) -> float:
     return float(out)
 
 
-def format_ass_time(seconds: float) -> str:
-    seconds = max(0.0, seconds)
-    h = int(seconds // 3600)
-    m = int((seconds % 3600) // 60)
-    s = int(seconds % 60)
-    cs = int(round((seconds - int(seconds)) * 100))
-    if cs == 100:
-        s += 1
-        cs = 0
+def format_ass_centiseconds(cs_total: int) -> str:
+    cs_total = max(0, cs_total)
+    total_s, cs = divmod(cs_total, 100)
+    h, rem = divmod(total_s, 3600)
+    m, s = divmod(rem, 60)
     return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
 
 
@@ -1655,7 +1978,7 @@ def escape_ass(text: str) -> str:
 
 
 def compact_subtitle_tokens(wt: list[dict]) -> list[dict]:
-    """Fusionne '60' + 'pour' + 'cent' en '60%' (et 'euros' -> '€') uniquement pour l'affichage sous-titres."""
+    """Fusionne '60' + 'pour' + 'cent' en '60%' (et 'euros'/'dollars' -> '€'/'$') pour les sous-titres."""
     out: list[dict] = []
     i = 0
     n = len(wt)
@@ -1689,7 +2012,56 @@ def compact_subtitle_tokens(wt: list[dict]) -> list[dict]:
     return out
 
 
+def group_words_for_tiktok(wt: list[dict]) -> list[list[dict]]:
+    """
+    Découpe les mots en micro-groupes dynamiques TikTok (1 à 2 mots, ou 3 si petit article <= 12 car.)
+    en forçant systématiquement une coupure sur chaque ponctuation (virgule, point...) ou pause >= 0.10s.
+    Garde 'POULPY T'EXPLIQUE !' groupé sur une seule ligne.
+    """
+    sig_items = [x for x in wt if x.get("is_sig")]
+    normal_items = [x for x in wt if not x.get("is_sig")]
+
+    groups: list[list[dict]] = []
+    cur: list[dict] = []
+    cur_chars = 0
+
+    for item in normal_items:
+        w_txt = item["word"]
+        clean_len = len(re.sub(r"[,.;:?!…]+$", "", w_txt))
+
+        if cur:
+            prev = cur[-1]
+            prev_has_punct = bool(re.search(r"[,.;:?!…]$", prev["word"]))
+            gap = item["start"] - prev["end"]
+            has_tiny = any(re.sub(r"\W+", "", x["word"].lower()) in TINY_FR_WORDS for x in cur) or (
+                re.sub(r"\W+", "", w_txt.lower()) in TINY_FR_WORDS
+            )
+            max_words = 3 if (has_tiny and (cur_chars + 1 + clean_len) <= 12) else 2
+
+            if prev_has_punct or gap >= 0.10 or len(cur) >= max_words or (cur_chars + 1 + clean_len) > 14:
+                groups.append(cur)
+                cur = [item]
+                cur_chars = clean_len
+            else:
+                cur.append(item)
+                cur_chars += 1 + clean_len
+        else:
+            cur = [item]
+            cur_chars = clean_len
+
+    if cur:
+        groups.append(cur)
+    if sig_items:
+        groups.append(sig_items)
+
+    return groups
+
+
 def write_ass_subtitles(all_chunks: list[dict], ass_path: Path) -> None:
+    """
+    Génère les sous-titres ASS remontés dans la zone optimale TikTok (MarginV=590)
+    avec synchronisation karaoké mot-par-mot au centième de seconde (zéro décalage visuel).
+    """
     header = """[Script Info]
 ScriptType: v4.00+
 PlayResX: 1080
@@ -1698,7 +2070,7 @@ WrapStyle: 0
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Poulpy,Montserrat,82,&H00FFFFFF,&H000000FF,&H000D0D0D,&H96000000,-1,0,0,0,100,100,1.5,0,1,11,6,2,80,130,485,1
+Style: Poulpy,Montserrat,84,&H00FFFFFF,&H000000FF,&H000D0D0D,&H96000000,-1,0,0,0,100,100,1.5,0,1,11,6,2,75,115,590,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -1707,25 +2079,52 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     lines = [header.strip()]
 
     for idx, ch in enumerate(all_chunks):
-        start_str = format_ass_time(ch["start"])
-        end_str = format_ass_time(ch["end"])
-        hi_clean = re.sub(r"\W+", "", str(ch.get("highlight", "")).lower())
         color_tag = palette[idx % len(palette)]
+        hi_clean = re.sub(r"\W+", "", str(ch.get("highlight", "")).lower())
+        w_items = ch["items"]
+        chunk_start_cs = int(round(ch["start"] * 100))
+        chunk_end_cs = max(chunk_start_cs + 6, int(round(ch["end"] * 100)))
 
-        rendered_words = []
-        for w in ch["words"]:
-            clean_w = re.sub(r"\W+", "", w.lower())
-            up_w = escape_ass(w.upper())
-            if (hi_clean and clean_w == hi_clean) or any(c.isdigit() for c in w):
-                rendered_words.append(
-                    f"{{{color_tag}\\fscx107\\fscy107}}{up_w}{{\\c&H00FFFFFF&\\fscx100\\fscy100}}"
-                )
+        # Calcule les bornes exactes en centièmes de seconde de chaque mot actif sans trou ni chevauchement
+        word_bounds_cs: list[tuple[int, int]] = []
+        cur_cs = chunk_start_cs
+        for j, item in enumerate(w_items):
+            if j + 1 < len(w_items):
+                nxt_cs = int(round(w_items[j + 1]["start"] * 100))
+                end_cs = max(cur_cs + 4, min(chunk_end_cs - (len(w_items) - 1 - j) * 3, nxt_cs))
             else:
-                rendered_words.append(up_w)
+                end_cs = max(cur_cs + 4, chunk_end_cs)
+            word_bounds_cs.append((cur_cs, end_cs))
+            cur_cs = end_cs
 
-        pop_anim = "{\\fscx86\\fscy86\\t(0,65,\\fscx106\\fscy106)\\t(65,125,\\fscx100\\fscy100)}"
-        text_payload = f"{pop_anim}{' '.join(rendered_words)}"
-        lines.append(f"Dialogue: 0,{start_str},{end_str},Poulpy,,0,0,0,,{text_payload}")
+        for active_idx, (s_cs, e_cs) in enumerate(word_bounds_cs):
+            if e_cs <= s_cs:
+                continue
+            start_str = format_ass_centiseconds(s_cs)
+            end_str = format_ass_centiseconds(e_cs)
+
+            rendered_words = []
+            for j, item in enumerate(w_items):
+                raw_w = re.sub(r"[,;:]+$", "", item["word"])
+                clean_w = re.sub(r"\W+", "", raw_w.lower())
+                up_w = escape_ass(raw_w.upper())
+                is_active = j == active_idx
+                is_special = (hi_clean and clean_w == hi_clean) or any(c.isdigit() for c in raw_w)
+
+                if is_active:
+                    rendered_words.append(f"{{{color_tag}}}{up_w}{{\\c&H00FFFFFF&}}")
+                elif is_special:
+                    rendered_words.append(f"{{\\c&H00A8F0FF&}}{up_w}{{\\c&H00FFFFFF&}}")
+                else:
+                    rendered_words.append(up_w)
+
+            pop_anim = (
+                "{\\fscx92\\fscy92\\t(0,45,\\fscx100\\fscy100)}"
+                if active_idx == 0
+                else "{\\fscx100\\fscy100}"
+            )
+            text_payload = f"{pop_anim}{' '.join(rendered_words)}"
+            lines.append(f"Dialogue: 0,{start_str},{end_str},Poulpy,,0,0,0,,{text_payload}")
 
     ass_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -1821,8 +2220,8 @@ def render_video(
                 )
 
             ov_chain = (
-                f"[bg][p]overlay=x='(W-w)/2+if(lt(t,0.15),{slide_dir}*(0.15-t)*240,0)':"
-                "y='295+if(lt(t,0.15),(0.15-t)*260,0)':shortest=1,format=yuv420p[v]"
+                f"[bg][p]overlay=x='(W-w)/2+if(lt(t,0.13),{slide_dir}*(0.13-t)*240,0)':"
+                "y='285+if(lt(t,0.13),(0.13-t)*240,0)':shortest=1,format=yuv420p[v]"
             )
             poulpy_input_args = ["-stream_loop", "-1", *dec_args, "-i", str(media_path)]
         else:
@@ -1831,8 +2230,8 @@ def render_video(
                 "rotate='0.055*sin(2*PI*t/1.25)':ow=920:oh=920:c=none[p]"
             )
             ov_chain = (
-                f"[bg][p]overlay=x='(W-w)/2+20*sin(2*PI*t/1.9)+if(lt(t,0.16),{slide_dir}*(0.16-t)*260,0)':"
-                "y='265+18*sin(2*PI*t/0.90)+if(lt(t,0.16),(0.16-t)*290,0)':"
+                f"[bg][p]overlay=x='(W-w)/2+20*sin(2*PI*t/1.9)+if(lt(t,0.14),{slide_dir}*(0.14-t)*250,0)':"
+                "y='255+18*sin(2*PI*t/0.90)+if(lt(t,0.14),(0.14-t)*260,0)':"
                 "shortest=1,format=yuv420p[v]"
             )
             poulpy_input_args = ["-loop", "1", "-r", "30", "-i", str(media_path)]
@@ -1853,10 +2252,11 @@ def render_video(
         video_clips.append(seg_clip)
 
         seg_wav = TEMP_DIR / f"seg_{i:02d}_pad.wav"
+        exact_samples = int(round(dur * 44100))
         subprocess.run(
             [
                 "ffmpeg", "-y", "-v", "error", "-i", str(seg["wav_path"]),
-                "-af", f"apad,atrim=0:{dur:.6f}",
+                "-af", f"apad,atrim=end_sample={exact_samples}",
                 "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le",
                 str(seg_wav),
             ],
@@ -1893,15 +2293,16 @@ def render_video(
         p for p in sfx_dir.glob("*") if p.suffix.lower() in {".mp3", ".wav", ".m4a"}
     ) if sfx_dir.exists() else []
 
+    # Micro-whoosh court calé sur la transition de cover (80ms) pour ne jamais couvrir le 1er mot à 160ms
     if sfx_files:
         sfx_input_args = ["-i", str(sfx_files[0])]
-        sfx_filter_tpl = "[{idx}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=0.28,adelay=130|130,apad[sfx]"
+        sfx_filter_tpl = "[{idx}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=0.18,adelay=60|60,apad[sfx]"
     else:
-        sfx_input_args = ["-f", "lavfi", "-i", "anoisesrc=color=pink:r=44100:a=0.34:d=0.18"]
+        sfx_input_args = ["-f", "lavfi", "-i", "anoisesrc=color=pink:r=44100:a=0.25:d=0.09"]
         sfx_filter_tpl = (
-            "[{idx}:a]highpass=f=280,lowpass=f=2400,"
-            "afade=t=in:st=0:d=0.05,afade=t=out:st=0.06:d=0.12,"
-            "aformat=sample_rates=44100:channel_layouts=stereo,volume=0.24,adelay=130|130,apad[sfx]"
+            "[{idx}:a]highpass=f=320,lowpass=f=2200,"
+            "afade=t=in:st=0:d=0.02,afade=t=out:st=0.03:d=0.06,"
+            "aformat=sample_rates=44100:channel_layouts=stereo,volume=0.16,adelay=60|60,apad[sfx]"
         )
 
     fonts_dir = get_asset_subdir("fonts", ("*.ttf", "*.otf"))
@@ -1911,13 +2312,18 @@ def render_video(
 
     voice_fx = (
         "highpass=f=85,"
-        "equalizer=f=210:width_type=o:width=1.2:g=2.2,"
-        "equalizer=f=3600:width_type=o:width=1.4:g=2.0,"
-        "acompressor=threshold=0.125:ratio=3:attack=8:release=110:makeup=1.55"
+        "equalizer=f=210:width_type=o:width=1.2:g=2.0,"
+        "equalizer=f=3500:width_type=o:width=1.4:g=2.4,"
+        "acompressor=threshold=0.14:ratio=2.8:attack=12:release=110:makeup=1.55"
     )
 
     if music_files:
         sfx_chain = sfx_filter_tpl.format(idx=3)
+        # Ducking léger de la musique sur les 1,8 premières secondes pour que le 1er mot ressorte à 100 %
+        music_chain = (
+            "[2:a]highpass=f=120,lowpass=f=8200,"
+            "volume='if(lt(t,1.8),0.055+0.022*(t/1.8),0.085)':eval=frame[ma]"
+        )
         subprocess.run(
             [
                 "ffmpeg", "-y",
@@ -1928,7 +2334,7 @@ def render_video(
                 "-filter_complex",
                 f"[0:v]{ass_filter}[v];"
                 f"[1:a]{voice_fx}[va];"
-                f"[2:a]highpass=f=120,lowpass=f=8500,volume=0.10[ma];"
+                f"{music_chain};"
                 f"{sfx_chain};"
                 f"[va][ma][sfx]amix=inputs=3:duration=first:normalize=0,"
                 f"alimiter=limit=0.95[a]",
@@ -1981,7 +2387,6 @@ def wait_for_public_url(url: str, retries: int = 10, delay_sec: int = 3) -> None
 
 
 def try_upload_buffer_hosted_asset(graphql_url: str, token: str, video_url: str) -> str:
-    """Option de secours via uploads.buffer.com si Buffer exige un asset id hébergé."""
     org_resp = requests.post(
         graphql_url,
         headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
@@ -2185,8 +2590,7 @@ async def step_generate() -> None:
         raise RuntimeError("Le plan JSON généré ne contient aucun segment valide.")
     plan["segments"] = segments
 
-    raw_voice_total = 0.0
-    used_bg_urls: set[str] = set()
+    used_bg_ids: set[str] = set()
     visual_topic_en = plan.get("visual_topic_en", "")
 
     for i, seg in enumerate(segments):
@@ -2197,28 +2601,46 @@ async def step_generate() -> None:
             visual_topic_en,
             plan.get("theme_color", "red_fire"),
             bg_dest,
-            used_urls=used_bg_urls,
+            used_ids=used_bg_ids,
         )
         seg["bg_path"] = bg_dest
 
         wav_dest = TEMP_DIR / f"voice_{i:02d}.wav"
         word_timings = await prepare_segment_voice(i, seg["text"], wav_dest)
         word_timings = compact_subtitle_tokens(word_timings)
-        audio_dur = probe_duration(wav_dest)
         seg["wav_path"] = wav_dest
         seg["word_timings"] = word_timings
-        seg["audio_dur"] = audio_dur
-        raw_voice_total += audio_dur
+        seg["audio_dur"] = probe_duration(wav_dest)
 
-    base_pauses = [0.24 if idx == 0 else 0.20 for idx in range(len(segments))]
-    extra_needed = max(0.0, MIN_VIDEO_DURATION_SEC - (COVER_INTRO_SEC + raw_voice_total + sum(base_pauses)))
-    extra_per_seg = extra_needed / max(1, len(segments))
+    # Pauses ultra-serrées : 0.12s fixe après 'Poulpy t'explique !', 0.15s entre les segments suivants
+    n_segs = len(segments)
+    base_pauses = [0.12 if idx == 0 else (0.38 if idx == n_segs - 1 else 0.15) for idx in range(n_segs)]
+    est_total = COVER_INTRO_SEC + sum(s["audio_dur"] for s in segments) + sum(base_pauses)
+
+    # Si le texte rogné sans blancs est légèrement sous 66.5s, on ajuste d'abord le tempo (0.93..0.99)
+    # UNIQUEMENT sur les segments 2..N pour ne jamais ralentir le Hook ni réintroduire de temps morts !
+    if est_total < MIN_VIDEO_DURATION_SEC and n_segs > 1:
+        body_voice_sum = sum(s["audio_dur"] for s in segments[1:])
+        needed = MIN_VIDEO_DURATION_SEC - est_total
+        if body_voice_sum > 1.0:
+            ideal_tempo = body_voice_sum / (body_voice_sum + needed)
+            applied_tempo = max(0.93, min(0.995, ideal_tempo))
+            if applied_tempo < 0.995:
+                print(f"[PACING] Ajustement doux du tempo corps ({applied_tempo:.3f}x) pour garantir >1m05s sans blanc mort.")
+                for seg in segments[1:]:
+                    stretch_segment_audio_and_timings(seg, applied_tempo)
+
+    raw_voice_total = sum(s["audio_dur"] for s in segments)
+    residual_needed = max(0.0, MIN_VIDEO_DURATION_SEC - (COVER_INTRO_SEC + raw_voice_total + sum(base_pauses)))
+    # Zéro padding sur le Segment 1 (idx == 0) pour garder l'enchaînement immédiat après "Poulpy t'explique !"
+    extra_per_body_seg = residual_needed / max(1, n_segs - 1) if n_segs > 1 else residual_needed
 
     ass_chunks = []
     cursor = COVER_INTRO_SEC
 
     for idx_seg, seg in enumerate(segments):
-        target_dur = seg["audio_dur"] + base_pauses[idx_seg] + extra_per_seg
+        pad_extra = 0.0 if (idx_seg == 0 and n_segs > 1) else extra_per_body_seg
+        target_dur = seg["audio_dur"] + base_pauses[idx_seg] + pad_extra
         seg["frames"] = max(15, math.ceil(target_dur * 30))
         seg["final_dur"] = seg["frames"] / 30.0
 
@@ -2226,35 +2648,30 @@ async def step_generate() -> None:
         if not wt:
             wt = compact_subtitle_tokens(_estimate_word_timings(seg["text"], seg["audio_dur"]))
 
-        grouped = []
-        cur_grp = []
-        cur_len = 0
-        for item in wt:
-            w_len = len(item["word"])
-            if cur_grp and (len(cur_grp) >= 3 or cur_len + 1 + w_len > 15):
-                grouped.append(cur_grp)
-                cur_grp = [item]
-                cur_len = w_len
-            else:
-                cur_grp.append(item)
-                cur_len += (1 + w_len) if cur_len else w_len
-        if cur_grp:
-            grouped.append(cur_grp)
+        grouped = group_words_for_tiktok(wt)
 
         for k, grp in enumerate(grouped):
             c_start = cursor + grp[0]["start"]
-            raw_end = cursor + grp[-1]["end"] + 0.10
+            raw_end = cursor + grp[-1]["end"] + 0.06
             if k + 1 < len(grouped):
                 next_start = cursor + grouped[k + 1][0]["start"]
-                if next_start - (cursor + grp[-1]["end"]) < 0.24:
+                if next_start - (cursor + grp[-1]["end"]) < 0.16:
                     c_end = next_start
                 else:
-                    c_end = min(raw_end, next_start - 0.01)
+                    c_end = min(raw_end, next_start)
             else:
                 c_end = min(raw_end, cursor + seg["final_dur"] - 0.02)
 
+            shifted_items = [
+                {
+                    "word": x["word"],
+                    "start": cursor + x["start"],
+                    "end": cursor + x["end"],
+                }
+                for x in grp
+            ]
             ass_chunks.append({
-                "words": [x["word"] for x in grp],
+                "items": shifted_items,
                 "start": c_start,
                 "end": max(c_start + 0.08, c_end),
                 "highlight": seg.get("highlight_word", ""),
