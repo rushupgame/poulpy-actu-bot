@@ -100,5 +100,13 @@
     "topic_slug": "satellites ia",
     "cover_pose": "serieux",
     "theme_color": "cyber_cyan"
+  },
+  {
+    "timestamp": 1798751419,
+    "title": "Tempête Éric: Sébastien Lecornu appelle à \"la plus grande prudence\" et à \"limiter les déplacements dans les départements concernés\"",
+    "url": "https://www.bfmtv.com/politique/gouvernement/tempete-eric-sebastien-lecornu-appelle-a-la-plus-grande-prudence-et-a-limiter-les-deplacements-dans-les-departements-concernes_AN-202612310483.html",
+    "topic_slug": "tempête éric",
+    "cover_pose": "inquiet",
+    "theme_color": "neon_purple"
   }
 ]
