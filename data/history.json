@@ -92,5 +92,13 @@
     "topic_slug": "disney+ partage compte",
     "cover_pose": "enquete",
     "theme_color": "steel_blue"
+  },
+  {
+    "timestamp": 1798743553,
+    "title": "Elle veut envoyer 88.000 satellites dans l'espace: après SpaceX, l'entreprise Starcloud est autorisée à lancer des centres de données pour l'IA en orbite",
+    "url": "https://www.bfmtv.com/economie/entreprises/elle-veut-envoyer-88-000-satellites-dans-l-espace-apres-space-x-l-entreprise-starcloud-est-autorisee-a-lancer-des-centres-de-donnees-pour-l-ia-en-orbite_AD-202612310430.html",
+    "topic_slug": "satellites ia",
+    "cover_pose": "serieux",
+    "theme_color": "cyber_cyan"
   }
 ]
