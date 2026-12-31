@@ -43,8 +43,8 @@ VOICE_PITCH = os.getenv("POULPY_VOICE_PITCH", "+0Hz")
 
 # Durée minimale ciblée à 66.5s pour rester au-dessus de 1 min 05 s (65s)
 MIN_VIDEO_DURATION_SEC = float(os.getenv("MIN_VIDEO_DURATION_SEC", "66.5"))
-COVER_FRAMES = 3
-COVER_INTRO_SEC = COVER_FRAMES / 30.0  # 3 frames exactes à 30 fps (0.10s) pour la miniature
+COVER_FRAMES = 1
+COVER_INTRO_SEC = COVER_FRAMES / 30.0  # 1 frame exacte à 30 fps (0.033s) pour la miniature
 
 # Dimensions et placements visuels optimisés (Poulpy agrandi + cover rééquilibrée + jingle 3D + emojis flottants)
 POULPY_VIDEO_SCALE = int(os.getenv("POULPY_VIDEO_SCALE", "960"))
@@ -116,10 +116,14 @@ RSS_FEEDS = [
 ]
 
 THEME_PALETTES = {
+    "steel_blue": ((25, 115, 210), (10, 35, 80)),
+    "neon_purple": ((145, 40, 220), (45, 10, 85)),
+    "amber_gold": ((225, 135, 15), (85, 40, 5)),
+    "cyber_cyan": ((0, 165, 195), (8, 45, 70)),
+    "magenta_pop": ((205, 30, 125), (75, 10, 50)),
+    "royal_indigo": ((65, 55, 215), (20, 15, 80)),
     "red_fire": ((210, 35, 25), (90, 10, 10)),
     "emerald_green": ((25, 165, 95), (10, 60, 35)),
-    "neon_purple": ((145, 40, 220), (45, 10, 85)),
-    "steel_blue": ((25, 115, 210), (10, 35, 80)),
 }
 
 TINY_FR_WORDS = {
@@ -463,6 +467,39 @@ def select_varied_cover_pose(
     chosen_pose = fallback_pool[seed_val % len(fallback_pool)]
     plan["cover_pose"] = chosen_pose
     return chosen_pose
+
+
+def select_varied_theme_color(
+    plan: dict,
+    history: list | None = None,
+    chosen_news: dict | None = None,
+) -> str:
+    """Empêche la répétition des fonds rouges/verts en tournant sur 8 palettes via history.json."""
+    all_themes = list(THEME_PALETTES.keys())
+    recent_themes = [
+        h.get("theme_color", "")
+        for h in (history or [])[-4:]
+        if h.get("theme_color") in THEME_PALETTES
+    ]
+    blocked = set(recent_themes[-3:])
+
+    raw_theme = str(plan.get("theme_color", "")).strip()
+    title_txt = ((chosen_news or {}).get("title", "") + plan.get("cover_title", "")).lower()
+    seed_val = sum((i + 1) * ord(c) for i, c in enumerate(title_txt)) if title_txt else int(time.time())
+
+    overused_rg = raw_theme in {"red_fire", "emerald_green"} and (seed_val % 3 != 0)
+
+    if raw_theme in THEME_PALETTES and raw_theme not in blocked and not overused_rg:
+        plan["theme_color"] = raw_theme
+        return raw_theme
+
+    pool = [t for t in all_themes if t not in blocked and t not in {"red_fire", "emerald_green"}]
+    if not pool:
+        pool = [t for t in all_themes if t not in blocked] or all_themes
+
+    chosen_theme = pool[seed_val % len(pool)]
+    plan["theme_color"] = chosen_theme
+    return chosen_theme
 
 
 def _clean_hook_sentence(raw_hook: str) -> str:
@@ -924,7 +961,7 @@ Règles impératives :
    - Segments 13 à 14 (~17 à 19 mots par segment) : ce que ça change concrètement pour nous au quotidien.
    - Segment 15 (~13 à 16 mots) : question simple, directe et proche du quotidien des gens pour donner envie de répondre en commentaire (ex: "Et toi, tu as déjà été ciblé par une arnaque ou un piratage ? Dis-le en commentaire !").
 5. "cover_title" : 2 ou 3 mots COURTS EN FRANÇAIS et EN MAJUSCULES sans émoji (ex: "ALERTE CYBER", "PRIX DU TRAIN", "KILAUEA EN FEU").
-6. "theme_color" : une valeur parmi ["red_fire", "emerald_green", "neon_purple", "steel_blue"].
+6. "theme_color" : une valeur parmi ["steel_blue", "neon_purple", "amber_gold", "cyber_cyan", "magenta_pop", "royal_indigo", "red_fire", "emerald_green"]. Évite les noms propres/acronymes anglais obscurs dans le texte oral.
 7. "visual_topic_en" : le sujet visuel concret global de la vidéo en 2 ou 3 mots anglais physiques (ex: "server room datacenter", "high speed train").
 8. VARIÉTÉ & COHÉRENCE DES POSES ("cover_pose" et chaque "pose" de segment, exactement parmi {poses_json_list}) :
 {pose_rules_block}
@@ -999,7 +1036,8 @@ Format JSON attendu :
 
     diversify_segment_poses(plan, pose_catalog)
     chosen_cover_pose = select_varied_cover_pose(plan, pose_catalog, history=history, chosen_news=chosen)
-    print(f"[COVER POSE] Expression retenue pour la miniature : {chosen_cover_pose}")
+    chosen_theme = select_varied_theme_color(plan, history=history, chosen_news=chosen)
+    print(f"[COVER POSE] Expression retenue pour la miniature : {chosen_cover_pose} | thème : {chosen_theme}")
     return chosen, plan
 
 
@@ -1042,6 +1080,7 @@ def _build_bg_tag_filters(visual_topic_en: str, bg_query: str) -> tuple[set[str]
     human_tags = {
         "person", "woman", "man", "girl", "boy", "people", "talking", "interview",
         "silhouette", "hoodie", "walking", "pedestrian", "human", "smiling", "couple",
+        "hand", "hands", "reporter", "journalist", "speaker", "presenter", "businessman",
     }
     return banned_tags, human_tags
 
@@ -1717,13 +1756,16 @@ def remove_outer_white_bg(
 
 
 def extract_first_frame(video_path: Path, decoder_args: list[str] | None = None) -> Path:
-    frame_png = TEMP_DIR / f"first_frame_{video_path.stem}.png"
+    frame_png = TEMP_DIR / f"peak_frame_{video_path.stem}.png"
     if not frame_png.exists():
         dec = decoder_args or []
-        subprocess.run(
-            ["ffmpeg", "-y", "-v", "error", *dec, "-i", str(video_path), "-frames:v", "1", str(frame_png)],
-            check=True,
-        )
+        for seek_s in ("1.2", "0.0"):
+            subprocess.run(
+                ["ffmpeg", "-y", "-v", "error", "-ss", seek_s, *dec, "-i", str(video_path), "-frames:v", "1", str(frame_png)],
+                check=False,
+            )
+            if frame_png.exists() and frame_png.stat().st_size > 1024:
+                break
     return frame_png
 
 
@@ -2417,9 +2459,16 @@ def build_cover(
 
 def sanitize_spoken_french(text: str) -> str:
     """Nettoie le texte envoyé au moteur TTS pour une prononciation française naturelle."""
-    spoken = re.sub(r"\bpoulpy\b", "Poulpi", text, flags=re.IGNORECASE)
+    spoken = re.sub(
+        r"\bpoulpy\s+t['’]explique\b",
+        "Poulpi, t'explique",
+        text,
+        flags=re.IGNORECASE,
+    )
+    spoken = re.sub(r"\bpoulpy\b", "Poulpi", spoken, flags=re.IGNORECASE)
     spoken = re.sub(r"\b([lLdD]['’])IA\b", r"\1I.A.", spoken)
     spoken = re.sub(r"\bIA\b", "I.A.", spoken)
+    spoken = re.sub(r"\bAPI\b", "A.P.I.", spoken)
     return spoken
 
 
@@ -2562,10 +2611,14 @@ def _write_sliced_stereo_wav(
     return n_frames / float(sr)
 
 
-def _strip_carrier_prefix_pcm(carrier_wav: Path, stripped_wav: Path) -> float:
+def _strip_carrier_prefix_pcm(
+    carrier_wav: Path,
+    stripped_wav: Path,
+    expected_onset_sec: float = 0.0,
+) -> float:
     """
-    Supprime le mot-amorce ('Ok.') en coupant dans la vallée de silence PCM réelle
-    entre 'Ok.' et le premier mot de la phrase, puis retourne l'instant coupé en secondes.
+    Supprime le mot-amorce ('Hum.') en coupant juste avant le WordBoundary réel
+    du premier mot de la phrase, sans risquer de couper dans une consonne occlusive.
     """
     with wave.open(str(carrier_wav), "rb") as wf:
         sr = wf.getframerate()
@@ -2573,32 +2626,16 @@ def _strip_carrier_prefix_pcm(carrier_wav: Path, stripped_wav: Path) -> float:
 
     samples = array.array("h")
     samples.frombytes(raw)
-    peaks, frames_per_win = _compute_stereo_window_peaks(samples, sr, win_sec=0.010)
-    if not peaks:
+    total_frames = len(samples) // 2
+    if total_frames == 0:
         shutil.copy2(carrier_wav, stripped_wav)
         return 0.0
 
-    sorted_p = sorted(peaks)
-    p95 = sorted_p[int(0.95 * (len(sorted_p) - 1))]
-    speech_thr = max(450, int(p95 * 0.08))
-    silence_thr = max(320, int(p95 * 0.038))
-
-    n_w = len(peaks)
-    w = 0
-    while w < n_w and peaks[w] < speech_thr:
-        w += 1
-    while w < n_w and peaks[w] >= silence_thr:
-        w += 1
-
-    gap_start = w
-    while w < n_w:
-        if peaks[w] >= speech_thr and max(peaks[w : min(n_w, w + 3)]) >= int(p95 * 0.12):
-            if (w - gap_start) >= 4:
-                cut_win = max(gap_start, w - 2)
-                start_frame = cut_win * frames_per_win
-                _write_sliced_stereo_wav(samples, sr, start_frame, len(samples) // 2, stripped_wav)
-                return cut_win * 0.010
-        w += 1
+    if expected_onset_sec > 0.12:
+        cut_sec = max(0.08, expected_onset_sec - 0.025)
+        start_frame = min(total_frames - 1, int(round(cut_sec * sr)))
+        _write_sliced_stereo_wav(samples, sr, start_frame, total_frames, stripped_wav)
+        return cut_sec
 
     shutil.copy2(carrier_wav, stripped_wav)
     return 0.0
@@ -2782,7 +2819,7 @@ async def synthesize_clean_wav(
     if use_carrier:
         carrier_mp3 = out_wav.with_suffix(".carrier.mp3")
         carrier_wav = out_wav.with_suffix(".carrier.wav")
-        c_words = await _raw_edge_tts(f"Ok. {spoken_input}", carrier_mp3, rate=rate, pitch=pitch)
+        c_words = await _raw_edge_tts(f"Hum. {spoken_input}", carrier_mp3, rate=rate, pitch=pitch)
         subprocess.run(
             [
                 "ffmpeg", "-y", "-v", "error", "-i", str(carrier_mp3),
@@ -2793,13 +2830,15 @@ async def synthesize_clean_wav(
         )
         carrier_mp3.unlink(missing_ok=True)
 
-        cut_sec = _strip_carrier_prefix_pcm(carrier_wav, raw_wav)
+        drop_idx = 1
+        while drop_idx < len(c_words) and not re.sub(r"\W+", "", c_words[drop_idx]["word"]):
+            drop_idx += 1
+        expected_onset = c_words[drop_idx]["start"] if drop_idx < len(c_words) else 0.0
+
+        cut_sec = _strip_carrier_prefix_pcm(carrier_wav, raw_wav, expected_onset_sec=expected_onset)
         carrier_wav.unlink(missing_ok=True)
 
-        if cut_sec > 0.05 and len(c_words) >= 2:
-            drop_idx = 1
-            while drop_idx < len(c_words) and not re.sub(r"\W+", "", c_words[drop_idx]["word"]):
-                drop_idx += 1
+        if cut_sec > 0.05 and drop_idx < len(c_words):
             words = [
                 {
                     "word": w["word"],
@@ -2837,7 +2876,7 @@ async def prepare_segment_voice(seg_idx: int, text: str, wav_dest: Path) -> list
                 hook_txt,
                 hook_wav,
                 rate=VOICE_RATE_HOOK,
-                force_carrier=True,
+                force_carrier=False,
             )
             dur_hook = probe_duration(hook_wav)
 
@@ -2849,8 +2888,8 @@ async def prepare_segment_voice(seg_idx: int, text: str, wav_dest: Path) -> list
                 force_carrier=False,
             )
 
-            lead_s = 0.06
-            pause_s = 0.12
+            lead_s = 0.03
+            pause_s = 0.08
             subprocess.run(
                 [
                     "ffmpeg", "-y", "-v", "error",
@@ -2882,13 +2921,13 @@ async def prepare_segment_voice(seg_idx: int, text: str, wav_dest: Path) -> list
                 })
             return combined
 
-    lead_s = 0.06 if seg_idx == 0 else 0.04
+    lead_s = 0.03 if seg_idx == 0 else 0.04
     body_wav = TEMP_DIR / f"raw_body_{seg_idx:02d}.wav"
     words = await synthesize_clean_wav(
         text,
         body_wav,
         rate=VOICE_RATE_HOOK if seg_idx == 0 else VOICE_RATE_BODY,
-        force_carrier=(seg_idx == 0),
+        force_carrier=False,
     )
 
     subprocess.run(
@@ -3947,6 +3986,7 @@ async def step_generate() -> None:
                     "url": chosen["url"],
                     "topic_slug": chosen["topic_slug"],
                     "cover_pose": plan.get("cover_pose", ""),
+                    "theme_color": plan.get("theme_color", ""),
                 },
             },
             ensure_ascii=False,
