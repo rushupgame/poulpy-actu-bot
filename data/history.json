@@ -76,5 +76,13 @@
     "topic_slug": "test salivaire fatigue",
     "cover_pose": "sceptique",
     "theme_color": "neon_purple"
+  },
+  {
+    "timestamp": 1798728568,
+    "title": "LES ÉCLAIREURS - Tempête Éric: le point sur les perturbations sur les lignes ferroviaires",
+    "url": "https://www.bfmtv.com/meteo/video-les-eclaireurs-tempete-eric-le-point-sur-les-perturbations-sur-les-lignes-ferroviaires_VN-202612310360.html",
+    "topic_slug": "tempête eric météo",
+    "cover_pose": "idee",
+    "theme_color": "amber_gold"
   }
 ]
