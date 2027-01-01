@@ -148,5 +148,13 @@
     "topic_slug": "tempête éric électricité",
     "cover_pose": "inquiet",
     "theme_color": "red_fire"
+  },
+  {
+    "timestamp": 1798835612,
+    "title": "Nouvel An : Le ministère de l’Intérieur recense 821 véhicules incendiés et plus de 550 interpellations",
+    "url": "https://www.20minutes.fr/faits_divers/4273038-20270101-nouvel-an-ministere-interieur-recense-821-vehicules-incendies-plus-550-interpellations?at_medium=display&at_campaign=149",
+    "topic_slug": "vehicules-incendies-nouvel-an",
+    "cover_pose": "serieux",
+    "theme_color": "steel_blue"
   }
 ]
