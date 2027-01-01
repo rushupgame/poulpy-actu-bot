@@ -981,7 +981,7 @@ Génère en JSON strict le paquet de production d'une vidéo TikTok 'Poulpy t'ex
 Règles impératives :
 1. FIDÉLITÉ : utilise UNIQUEMENT les faits de la source (n'invente aucun chiffre, aucune conséquence). Ne répète jamais deux fois la même statistique ou la même idée.
 2. ACCROCHE ("hook_question", générée EN PREMIER) : 8 à 11 mots, sujet concret nommé dès le début, impact personnel ou paradoxe. Phrase affirmative percutante ou question directe, SANS inversion grammaticale ("inquiète-t-elle" interdit), sans émoji, sans "Poulpy t'explique". Elle doit rester strictement vraie.
-3. LANGUE ORALE : français naturel, tutoiement, phrases courtes et de longueurs variées. Aucun jargon ni nom d'institut obscur (dis "les experts", "les chercheurs"). Aucun chiffre à décimales au-dessus de 10. Écris "pour cent", "euros", "dollars" en toutes lettres. Plages d'années : "2023 à 2024".
+3. LANGUE ORALE : écris TOUS les nombres en chiffres ("3 jours", "300000 foyers"), sauf "un" et "une". Français naturel, tutoiement, phrases courtes et de longueurs variées. Aucun jargon ni nom d'institut obscur (dis "les experts", "les chercheurs"). Aucun chiffre à décimales au-dessus de 10. Écris "pour cent", "euros", "dollars" en toutes lettres. Plages d'années : "2023 à 2024".
 4. STRUCTURE EN 14 SEGMENTS :
    - Segment 1 : "hook_question" suivi de " Poulpy t'explique !"
    - Segments 2 à 4 (16 à 18 mots) : le fait (qui, quoi, où, quand). Le segment 4 relance la curiosité avec une vraie surprise présente dans la source.
@@ -1001,7 +1001,7 @@ Règles impératives :
 12. "bg_query" : 2 ou 3 mots anglais simples d'OBJETS, LIEUX OU ACTIONS PHYSIQUES CONCRETS idéaux pour chercher une vidéo stock B-roll sur Pixabay (ex: "server room", "high speed train", "supermarket checkout", "volcano lava" — JAMAIS de mots abstraits comme "vulnerability", "protection", "dynamic" ou "question").
 
 13. "tone" : "grave" (hausse, crise, catastrophe, risque, perte), "neutre" ou "positif". Sur un sujet grave, aucune pose joyeuse.
-14. "caption_seo" se termine par exactement 5 hashtags : 3 mots-clés de recherche précis sur le sujet, puis #decryptage et #poulpytexplique.
+14. DESCRIPTION : "caption_points" = 3 faits courts différents tirés de la source ; "caption_question" = une question d'opinion courte ; "hashtags" = 3 mots-clés de recherche précis sur le sujet, sans #.
 
 Format JSON attendu :
 {{
@@ -1011,7 +1011,9 @@ Format JSON attendu :
   "theme_color": "steel_blue",
   "cover_pose": "{sample_cover_pose}",
   "visual_topic_en": "datacenter server cybersecurity",
-  "caption_seo": "🚨 Pourquoi les cyberattaques explosent partout en fin d'année ?\\n\\n📌 Ce qu'il faut retenir :\\n• Point 1\\n• Point 2\\n• Point 3\\n\\nSource : ...\\nTu as déjà été ciblé ? Toi, tu choisis quoi ? 👇\\n\\n#cyberattaque #securiteinformatique #motdepasse #decryptage #poulpytexplique",
+  "caption_points": ["fait 1", "fait 2", "fait 3"],
+  "caption_question": "Toi, tu choisis quoi ?",
+  "hashtags": ["cyberattaque", "securiteinformatique", "motdepasse"],
   "segments": [
     {{
       "text": "Pourquoi les cyberattaques explosent partout en fin d'année ? Poulpy t'explique !",
@@ -1068,6 +1070,9 @@ Format JSON attendu :
             print(f"[SCRIPT] Conservation du jet précédent ({exc})")
 
     # Normalisation du texte (affiché ET parlé)
+    for key in ("hook_question", "cover_title"):
+        if plan.get(key):
+            plan[key] = french_words_to_digits(str(plan[key]))
     for seg in plan.get("segments", []):
         seg["text"] = normalize_script_text(seg.get("text", ""))
     # Sur un sujet grave, on retire les poses joyeuses
@@ -2516,8 +2521,120 @@ def build_cover(
     base.convert("RGB").save(out_path, "PNG")
 
 
+FR_NUMBER_VALUES = {
+    "un": 1, "une": 1, "deux": 2, "trois": 3, "quatre": 4, "cinq": 5, "six": 6, "sept": 7,
+    "huit": 8, "neuf": 9, "dix": 10, "onze": 11, "douze": 12, "treize": 13, "quatorze": 14,
+    "quinze": 15, "seize": 16, "vingt": 20, "vingts": 20, "trente": 30, "quarante": 40,
+    "cinquante": 50, "soixante": 60, "cent": 100, "cents": 100, "mille": 1000,
+}
+
+
+def french_words_to_digits(text: str) -> str:
+    """'quarante-huit' -> '48', 'trois cent mille' -> '300000'. 'un'/'une' seuls restent en lettres."""
+    tokens = re.split(r"(\s+)", text)
+    out: list[str] = []
+    i, n = 0, len(tokens)
+
+    def parts_of(tok: str):
+        m = re.match(r"^([«(\"]*(?:[dl]['’])?)(.*?)([.,;:!?…»)\"]*)$", tok, flags=re.IGNORECASE)
+        pre, core, post = m.groups()
+        parts = core.lower().split("-")
+        ok = bool(core) and all(x in FR_NUMBER_VALUES or x == "et" for x in parts) and parts != ["et"]
+        return pre, parts if ok else None, post
+
+    while i < n:
+        pre, parts, post = parts_of(tokens[i]) if tokens[i].strip() else ("", None, "")
+        prev = next((t.lower() for t in reversed(out) if t.strip()), "")
+        # "un pour cent" : "cent" n'est pas un nombre ici ; "flambant neuf" non plus
+        if (parts is None or parts[0] == "et"
+                or (parts in (["cent"], ["cents"]) and prev and (prev == "pour" or prev[-1].isdigit()))
+                or (parts == ["neuf"] and prev in {"de", "tout", "flambant", "à"})):
+            out.append(tokens[i])
+            i += 1
+            continue
+        words, j, end_post = list(parts), i, post
+        while not end_post and j + 2 < n:
+            pre2, nxt, post2 = parts_of(tokens[j + 2])
+            if tokens[j + 2].lower() == "et" and j + 4 < n:
+                _, after, post3 = parts_of(tokens[j + 4])
+                if after and after[0] in {"un", "une", "onze"}:
+                    words += ["et", *after]
+                    j, end_post = j + 4, post3
+                    continue
+            if not nxt or pre2 or nxt[0] == "et":
+                break
+            words += nxt
+            j, end_post = j + 2, post2
+
+        if words in (["un"], ["une"]):
+            out.append(tokens[i])
+            i += 1
+            continue
+        total = current = 0
+        for w in words:
+            if w == "et":
+                continue
+            v = FR_NUMBER_VALUES[w]
+            if w in {"vingt", "vingts"} and current % 100 == 4:
+                current += 76  # quatre-vingt(s)
+            elif w in {"cent", "cents"} and current < 10:
+                current = (current or 1) * 100
+            elif w in {"cent", "cents"}:
+                end_post = " cents" + end_post  # cinquante cents
+            elif w == "mille":
+                total += (current or 1) * 1000
+                current = 0
+            else:
+                current += v
+        out.append(f"{pre}{total + current}{end_post}")
+        i = j + 1
+
+    result = "".join(out)
+    return re.sub(r"(\d+) virgule (\d+)", r"\1,\2", result)
+
+
+def space_thousands(text: str, sep: str = "\u202f") -> str:
+    """300000 -> 300 000 (les années à 4 chiffres ne sont pas touchées)."""
+    return re.sub(r"\d{5,}", lambda m: f"{int(m.group(0)):,}".replace(",", sep), text)
+
+
+def build_caption(plan: dict, chosen: dict) -> str:
+    """Description assemblée par le code : sa structure ne dépend plus du bon vouloir du LLM."""
+    def clean(v) -> str:
+        return french_words_to_digits(re.sub(r"^[#•\-\s🚨]+", "", str(v or "")).strip())
+
+    segs = [s.get("text", "") for s in plan.get("segments", [])]
+    raw_points = plan.get("caption_points")
+    points = [clean(x) for x in raw_points if clean(x)] if isinstance(raw_points, list) else []
+    for k in (1, 5, 10):  # secours : phrases du script
+        if len(points) < 3 and k < len(segs):
+            points.append(clean(re.split(r"(?<=[.!?])\s", segs[k])[0]))
+
+    question = clean(plan.get("caption_question")) or (clean(segs[-1]) if segs else "Et toi, tu en penses quoi ?")
+
+    raw_tags = plan.get("hashtags") if isinstance(plan.get("hashtags"), list) else []
+    if not raw_tags:
+        raw_tags = [plan.get("cover_title", "").replace(" ", ""), "actu", "france"]
+    tags: list[str] = []
+    for t in [*raw_tags[:3], "decryptage", "poulpytexplique"]:
+        tag = "#" + re.sub(r"\W+", "", str(t).lower())
+        if len(tag) > 1 and tag not in tags:
+            tags.append(tag)
+
+    caption = (
+        f"🚨 {clean(plan.get('hook_question') or chosen['title'])}\n\n"
+        "📌 Ce qu'il faut retenir :\n"
+        + "\n".join(f"• {x}" for x in points[:3])
+        + f"\n\nSource : {chosen['source']}\n"
+        f"{question} Dis-le en commentaire 👇\n\n"
+        + " ".join(tags)
+    )
+    return space_thousands(caption)
+
+
 def normalize_script_text(text: str) -> str:
-    """Nettoie le script avant TTS et sous-titres (symboles, décimales, années, El Niño)."""
+    """Nettoie le script avant TTS et sous-titres (nombres, symboles, décimales, années, El Niño)."""
+    text = french_words_to_digits(text)
     t = re.sub(r"\b((?:19|20)\d{2})\s*[-–]\s*((?:19|20)\d{2})\b", r"\1 à \2", text)
     t = re.sub(r"(\d)\s*%", r"\1 pour cent", t)
     t = re.sub(r"(\d)\s*€", r"\1 euros", t)
@@ -3205,7 +3322,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             for j, item in enumerate(w_items):
                 raw_w = re.sub(r"[,;:]+$", "", item["word"])
                 clean_w = re.sub(r"\W+", "", raw_w.lower())
-                up_w = escape_ass(raw_w.upper())
+                up_w = space_thousands(escape_ass(raw_w.upper()), "\\h")
                 is_active = j == active_idx
                 is_special = (hi_clean and clean_w == hi_clean) or any(c.isdigit() for c in raw_w)
 
@@ -4080,7 +4197,7 @@ async def step_generate() -> None:
     if checked < HARD_MIN_DURATION_SEC:
         raise RuntimeError(f"Vidéo trop courte ({checked:.2f}s < {HARD_MIN_DURATION_SEC}s) : publication bloquée.")
 
-    caption_text = format_tiktok_caption(plan.get("caption_seo", chosen["title"]))
+    caption_text = format_tiktok_caption(build_caption(plan, chosen))
     (OUTPUT_DIR / "caption.txt").write_text(caption_text, encoding="utf-8")
 
     ts = int(time.time())
