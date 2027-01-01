@@ -124,5 +124,13 @@
     "topic_slug": "cyberattaque ville bourges",
     "cover_pose": "enquete",
     "theme_color": "magenta_pop"
+  },
+  {
+    "timestamp": 1798813808,
+    "title": "Tempête Eric : Ce 1er janvier annonce-t-il une année 2027 de catastrophes naturelles ?",
+    "url": "https://www.20minutes.fr/planete/canicule/4273013-20270101-tempete-eric-1er-janvier-annonce-annee-2027-catastrophes-naturelles?at_medium=display&at_campaign=149",
+    "topic_slug": "tempête eric météo",
+    "cover_pose": "serieux",
+    "theme_color": "amber_gold"
   }
 ]
