@@ -1,15 +1,7 @@
 name: Poulpy Actu 6x Jour (Buffer)
 
 on:
-  schedule:
-    # Minutes décalées hors des pics mondiaux (:00 et :30) pour éviter les files d'attente et runs sautés sur GitHub Actions
-    # Heures UTC -> correspond à ~07h23, 09h53, 12h23, 15h53, 18h53 et 21h23 à Paris en hiver (+1h en été)
-    - cron: '23 6 * * *'
-    - cron: '53 8 * * *'
-    - cron: '23 11 * * *'
-    - cron: '53 14 * * *'
-    - cron: '53 17 * * *'
-    - cron: '23 20 * * *'
+  # Déclenchement précis piloté par Google Apps Script (file prioritaire GitHub Actions)
   repository_dispatch:
     types: [poulpy-publish]
   workflow_dispatch:
@@ -37,7 +29,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      DO_PUBLISH: ${{ github.event_name == 'schedule' || github.event_name == 'repository_dispatch' || inputs.publish_to_buffer == true || inputs.publish_to_buffer == 'true' }}
+      DO_PUBLISH: ${{ github.event_name == 'repository_dispatch' || inputs.publish_to_buffer == true || inputs.publish_to_buffer == 'true' }}
       ONLY_CHECK_BUFFER: ${{ inputs.check_buffer_only == true || inputs.check_buffer_only == 'true' }}
 
     steps:
@@ -66,7 +58,7 @@ jobs:
           sudo apt-get install -y ffmpeg fontconfig fonts-dejavu-core fonts-noto-color-emoji
           mkdir -p assets/fonts
           if [ ! -f assets/fonts/Montserrat-ExtraBold.ttf ]; then
-            curl -sSL "https://raw.githubusercontent.com/JulietaUla/Montserrat/master/fonts/ttf/Montserrat-ExtraBold.ttf"               -o assets/fonts/Montserrat-ExtraBold.ttf || true
+            curl -sSL "https://raw.githubusercontent.com/JulietaUla/Montserrat/master/fonts/ttf/Montserrat-ExtraBold.ttf" -o assets/fonts/Montserrat-ExtraBold.ttf || true
           fi
           fc-cache -f
           pip install -r requirements.txt
