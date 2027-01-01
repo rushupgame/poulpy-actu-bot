@@ -116,5 +116,13 @@
     "topic_slug": "surpopulation prisons",
     "cover_pose": "colere",
     "theme_color": "royal_indigo"
+  },
+  {
+    "timestamp": 1798767227,
+    "title": "Cyberattaque : Le site de la ville de Bourges piraté, le hacker « 0xRuby » interpelle Laurent Nuñez",
+    "url": "https://www.20minutes.fr/high-tech/4272983-20270101-cyberattaque-site-ville-bourges-pirate-hacker-0xruby-interpelle-laurent-nunez?at_medium=display&at_campaign=149",
+    "topic_slug": "cyberattaque ville bourges",
+    "cover_pose": "enquete",
+    "theme_color": "magenta_pop"
   }
 ]
