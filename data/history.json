@@ -140,5 +140,13 @@
     "topic_slug": "hausse prix pétrole",
     "cover_pose": "colere",
     "theme_color": "cyber_cyan"
+  },
+  {
+    "timestamp": 1798826570,
+    "title": "Tempête Eric : 400 000 foyers sont privés d'électricité, principalement dans la moitié nord de la France, annonce Enedis",
+    "url": "https://www.franceinfo.fr/environnement/meteo/direct-tempete-eric-le-lot-place-en-vigilance-orange-pluie-inondation-pour-la-journee-de-vendredi-64-departements-en-alerte-au-total_8352206.html#xtor=RSS-3-[lestitres]",
+    "topic_slug": "tempête éric électricité",
+    "cover_pose": "inquiet",
+    "theme_color": "red_fire"
   }
 ]
