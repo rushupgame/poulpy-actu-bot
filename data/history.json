@@ -164,5 +164,13 @@
     "topic_slug": "david-lisnard-presidential",
     "cover_pose": "sceptique",
     "theme_color": "neon_purple"
+  },
+  {
+    "timestamp": 1798871593,
+    "title": "Visualisez les nouveaux tarifs des TGV qui entrent en vigueur en 2027",
+    "url": "https://www.franceinfo.fr/economie/transports/sncf/visualisez-les-nouveaux-tarifs-des-tgv-qui-entrent-en-vigueur-en-2027_8349848.html#xtor=RSS-3-[lestitres]",
+    "topic_slug": "tgv tarifs",
+    "cover_pose": "enquete",
+    "theme_color": "amber_gold"
   }
 ]
